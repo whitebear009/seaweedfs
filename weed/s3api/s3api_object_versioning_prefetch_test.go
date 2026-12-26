@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -196,4 +198,30 @@ func TestListObjectVersionsReadAheadLeavesAFailedFiler(t *testing.T) {
 			require.Empty(t, down.foldersReadAhead())
 		})
 	}
+}
+
+// Once the walk's listings leave the filer it reads ahead from, the read-ahead
+// stops for the rest of the walk, also when they come back to that filer.
+func TestListObjectVersionsReadAheadStopsWhenTheWalkLeavesItsFiler(t *testing.T) {
+	s3a := newFailoverTestServer(t, "127.0.0.1:1", "127.0.0.1:2")
+	pinned := s3a.getFilerAddress()
+	p := newListPrefetcher(context.Background(), nil, 1000, listWalkDescends)
+	defer p.close()
+	vc := &versionCollector{s3a: s3a, prefetch: p, prefetchFiler: pinned}
+	require.Same(t, p, vc.readAhead())
+
+	other := pb.ServerAddress("127.0.0.1:2")
+	if pinned == other {
+		other = "127.0.0.1:1"
+	}
+	s3a.filerClient.SetCurrentFiler(other)
+	require.Equal(t, other, s3a.getFilerAddress())
+	require.Nil(t, vc.readAhead())
+	s3a.filerClient.SetCurrentFiler(pinned)
+	require.Equal(t, pinned, s3a.getFilerAddress())
+	require.Nil(t, vc.readAhead())
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.True(t, p.closed)
 }

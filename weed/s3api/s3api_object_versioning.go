@@ -621,10 +621,12 @@ type versionCollector struct {
 }
 
 // readAhead returns the prefetcher while its filer is the one the walk's own
-// listings use. They fail over and leave a filer; nothing waits for it then.
+// listings use. They fail over and leave a filer: the prefetcher stops then, and
+// nothing waits for it for the rest of the walk, also if they come back.
 func (vc *versionCollector) readAhead() *listPrefetcher {
-	if vc.prefetch == nil || vc.s3a.getFilerAddress() != vc.prefetchFiler {
-		return nil
+	if vc.prefetch != nil && vc.s3a.getFilerAddress() != vc.prefetchFiler {
+		vc.prefetch.close()
+		vc.prefetch = nil
 	}
 	return vc.prefetch
 }
