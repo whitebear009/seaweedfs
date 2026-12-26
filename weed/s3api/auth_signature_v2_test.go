@@ -576,6 +576,8 @@ func TestSignatureV2SignsTheResourceAsClientsDo(t *testing.T) {
 		{"/bucket/key" + disposition, `/bucket/key?response-content-disposition=attachment; filename="R&D 1.txt"`, s3err.ErrNone},
 		{"/bucket/key" + disposition + "&versionId=v1", `/bucket/key?response-content-disposition=attachment; filename="R&D 1.txt"&versionId=v1`, s3err.ErrNone},
 		{"/bucket/key?response-content-type=text%2Fx%26versionId%3Dv1", "/bucket/key?response-content-type=text/x&versionId=v1", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket/key?response-content-type=text%2Fx%26versionId%3Dv1", "/bucket/key?response-content-type=text%2Fx%26versionId%3Dv1", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket/key?versionId=a%2Bb", "/bucket/key?versionId=a%2Bb", s3err.ErrNone},
 	} {
 		t.Run(tt.uri+" signed as "+tt.resource, func(t *testing.T) {
 			newRequest := func() *http.Request {

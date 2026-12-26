@@ -196,7 +196,7 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 		return nil, errCode
 	}
 	signature := v2Auth[strings.LastIndex(v2Auth, ":")+1:]
-	if !matchesResourceV2(resource, func(resource string) bool {
+	if !matchesResourceV2(r, resource, func(resource string) bool {
 		expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
 		return compareSignatureV2(signature, expectedAuth[strings.LastIndex(expectedAuth, ":")+1:])
 	}) {
@@ -262,7 +262,7 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	if !matchesResourceV2(resource, func(resource string) bool {
+	if !matchesResourceV2(r, resource, func(resource string) bool {
 		return compareSignatureV2(signature, preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires))
 	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
@@ -272,10 +272,25 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	return identity, s3err.ErrNone
 }
 
-// matchesResourceV2 reports whether the signature matches for resource. The
-// bucket of a path "/bucket" may also be signed as "/bucket/", as boto3 does.
-func matchesResourceV2(resource string, matches func(resource string) bool) bool {
+// matchesResourceV2 reports whether the request's signature matches for resource.
+// The bucket of a path "/bucket" may also be signed as "/bucket/", as boto3 does.
+func matchesResourceV2(r *http.Request, resource string, matches func(resource string) bool) bool {
+	for key, values := range r.URL.Query() {
+		if strings.HasPrefix(key, responseOverridePrefix) && slices.ContainsFunc(values, holdsSignedKeyV2) {
+			return false
+		}
+	}
 	return matches(resource) || len(resource) > 1 && strings.LastIndex(resource, "/") == 0 && matches(resource+"/")
+}
+
+// holdsSignedKeyV2 reports whether a response override reads as a further signed key
+// once it is signed without its escapes, as "x&versionId=1" does. It would pass for
+// the two keys.
+func holdsSignedKeyV2(value string) bool {
+	return slices.ContainsFunc(strings.Split(value, "&")[1:], func(further string) bool {
+		key, _, _ := strings.Cut(further, "=")
+		return slices.Contains(resourceList, key)
+	})
 }
 
 // encodedResourceV2 returns the request path with the virtual-hosted bucket
@@ -402,13 +417,22 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 	return stringToSign
 }
 
+// responseOverridePrefix starts the query keys that set a header of the response.
+// Signature V2 signs their values without the escapes of the URL.
+const responseOverridePrefix = "response-"
+
 // canonicalizedResourceV2 - canonicalize the resource string for signature V2.
 func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
 	queries := strings.Split(encodedQuery, "&")
 	keyval := make(map[string][]string)
 	for _, query := range queries {
 		key, val, _ := strings.Cut(query, "=")
-		keyval[key] = append(keyval[key], signedValueV2(val))
+		if strings.HasPrefix(key, responseOverridePrefix) {
+			if unescaped, err := url.QueryUnescape(val); err == nil {
+				val = unescaped
+			}
+		}
+		keyval[key] = append(keyval[key], val)
 	}
 
 	// Every value of a repeated key is signed: handlers read the first one.
@@ -430,22 +454,6 @@ func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
 
 	// If queries are present then the canonicalized resource is set to encodedResource + "?" + strings.Join(canonicalQueries, "&")
 	return encodedResource + "?" + strings.Join(canonicalQueries, "&")
-}
-
-// signedValueV2 returns the value of a query key as signature V2 signs it, without
-// the escapes of the URL. One that would read as a further signed key then, such as
-// "x&versionId=1", stays escaped, so it does not pass for the two keys.
-func signedValueV2(escaped string) string {
-	value, err := url.QueryUnescape(escaped)
-	if err != nil {
-		return escaped
-	}
-	for _, further := range strings.Split(value, "&")[1:] {
-		if key, _, _ := strings.Cut(further, "="); slices.Contains(resourceList, key) {
-			return escaped
-		}
-	}
-	return value
 }
 
 // canonicalizedAmzHeadersV2 - canonicalize the x-amz-* headers for signature V2.
