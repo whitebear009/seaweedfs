@@ -124,6 +124,7 @@ func TestCopyFromDirectoryMarker(t *testing.T) {
 	replace := map[string]string{s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Color": "red"}
 	for name, tc := range map[string]struct {
 		versioning  string
+		source      string
 		destination string
 		headers     map[string]string
 		wantColor   string
@@ -132,6 +133,7 @@ func TestCopyFromDirectoryMarker(t *testing.T) {
 		"to a marker":                       {destination: "r/", wantColor: "blue"},
 		"to a marker replacing metadata":    {destination: "r/", wantColor: "red", headers: replace},
 		"to a marker in a versioned bucket": {versioning: s3_constants.VersioningEnabled, destination: "r/", wantColor: "blue"},
+		"as the null version":               {versioning: s3_constants.VersioningEnabled, source: "?versionId=null", destination: "r/", wantColor: "blue"},
 		"to itself replacing metadata":      {destination: "d/", wantColor: "red", headers: replace},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -144,7 +146,7 @@ func TestCopyFromDirectoryMarker(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPut, "/b/"+tc.destination, nil)
 			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": tc.destination})
-			req.Header.Set("X-Amz-Copy-Source", "/b/d/")
+			req.Header.Set("X-Amz-Copy-Source", "/b/d/"+tc.source)
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
