@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,9 +17,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // slowListFiler takes a moment for each listing, counts those under way, and
@@ -45,11 +48,23 @@ func (f *slowListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fil
 		if f.failReadAhead {
 			return errors.New("connection reset")
 		}
+		stream = chunksAsETagStream{stream}
 	}
 	if f.down {
 		return status.Error(codes.Unavailable, "filer unavailable")
 	}
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
+}
+
+// chunksAsETagStream sends the entries without their chunks, as the filer does.
+type chunksAsETagStream struct {
+	filer_pb.SeaweedFiler_ListEntriesServer
+}
+
+func (s chunksAsETagStream) Send(resp *filer_pb.ListEntriesResponse) error {
+	entry := cloneProtoEntry(resp.Entry)
+	filer.ChunksToETag(entry)
+	return s.SeaweedFiler_ListEntriesServer.Send(&filer_pb.ListEntriesResponse{Entry: entry})
 }
 
 func (f *slowListFiler) foldersReadAhead() []string {
@@ -60,7 +75,7 @@ func (f *slowListFiler) foldersReadAhead() []string {
 
 // versionedTree has keys with versions, delete markers and null versions, keys
 // next to a folder of their name, and a key with more versions than are read
-// ahead.
+// ahead. The versions' data is in one, two or three chunks.
 func versionedTree(bucket string) map[string][]*filer_pb.Entry {
 	tree := map[string][]*filer_pb.Entry{}
 	addFolder := func(dir, name string) string {
@@ -70,12 +85,15 @@ func versionedTree(bucket string) map[string][]*filer_pb.Entry {
 	addVersions := func(dir, key string, count int) {
 		tree[dir] = append(tree[dir], versionedDir(key, fmt.Sprintf("%s-%03d", key, count-1)))
 		for i := range count {
-			tree[dir+"/"+key+s3_constants.VersionsFolder] = append(tree[dir+"/"+key+s3_constants.VersionsFolder],
-				versionFile(fmt.Sprintf("%s-%03d", key, i), i%5 == 4))
+			version := versionFile(fmt.Sprintf("%s-%03d", key, i), i%5 == 4)
+			if i%5 != 4 {
+				version.Chunks = chunksOf(version.Name, 1+i%3)
+			}
+			tree[dir+"/"+key+s3_constants.VersionsFolder] = append(tree[dir+"/"+key+s3_constants.VersionsFolder], version)
 		}
 	}
 	addNull := func(dir, key string) {
-		tree[dir] = append(tree[dir], &filer_pb.Entry{Name: key, Attributes: &filer_pb.FuseAttributes{Mtime: 1, FileSize: 3}})
+		tree[dir] = append(tree[dir], &filer_pb.Entry{Name: key, Attributes: &filer_pb.FuseAttributes{Mtime: 1}, Chunks: chunksOf(key, 2)})
 	}
 	addFolder(bucket, s3_constants.MultipartUploadsFolder)
 	for i := range 90 {
@@ -105,6 +123,14 @@ func versionedTree(bucket string) map[string][]*filer_pb.Entry {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	}
 	return tree
+}
+
+func chunksOf(data string, count int) (chunks []*filer_pb.FileChunk) {
+	for i := range count {
+		chunks = append(chunks, &filer_pb.FileChunk{Offset: int64(i * len(data)), Size: uint64(len(data)),
+			ETag: base64.StdEncoding.EncodeToString(util.Md5(fmt.Appendf(nil, "%s %d", data, i)))})
+	}
+	return chunks
 }
 
 type versionsQuery struct{ prefix, delimiter, keyMarker, versionIdMarker string }
