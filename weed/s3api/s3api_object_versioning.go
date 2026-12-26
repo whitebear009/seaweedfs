@@ -638,6 +638,15 @@ func (vc *versionCollector) descends(entry *filer_pb.Entry) bool {
 		!strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder)
 }
 
+// versionsFolderKey is the key a walked folder holds the versions of, or the
+// folder with a trailing slash.
+func versionsFolderKey(folder string) string {
+	if key, ok := strings.CutSuffix(folder, s3_constants.VersionsFolder); ok {
+		return key
+	}
+	return folder + "/"
+}
+
 // listFolder lists a folder from its start or after startFrom.
 func (vc *versionCollector) listFolder(dir, prefix, startFrom string, inclusive bool, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
 	request := &filer_pb.ListEntriesRequest{Directory: dir, Prefix: prefix, StartFromFileName: startFrom, Limit: limit}
@@ -1152,11 +1161,12 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 		page := newListedPage(entries, fromStart, isLast)
 		for _, entry := range entries {
 			// The walk lists only a part of the folders that lead to the prefix or
-			// to the marker, and passes over those before the marker.
+			// to the marker, and passes over those before the marker. A .versions
+			// folder stands for its key.
 			if !vc.descends(entry) {
 				continue
 			}
-			if folder := path.Join(relativePath, entry.Name) + "/"; strings.HasPrefix(folder, vc.prefix) && folder >= vc.keyMarker {
+			if key := versionsFolderKey(path.Join(relativePath, entry.Name)); strings.HasPrefix(key, vc.prefix) && key >= vc.keyMarker {
 				vc.readAhead().add(currentPath + "/" + entry.Name)
 			}
 		}

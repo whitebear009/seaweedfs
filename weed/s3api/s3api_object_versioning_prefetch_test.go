@@ -170,6 +170,7 @@ func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 		{keyMarker: "k40", versionIdMarker: "k40-030"},
 		{keyMarker: "k05/s20", versionIdMarker: "k05/s20-000"},
 		{keyMarker: "n-20", versionIdMarker: "n-20-000"},
+		{keyMarker: "k40.a"},
 	} {
 		for _, maxCollect := range []int{2, 11, 1001} {
 			t.Run(fmt.Sprintf("%+v/%d", q, maxCollect), func(t *testing.T) {
@@ -179,8 +180,8 @@ func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 				s3a.option.BucketsPath = "/buckets"
 				requireSameAsSerialWalk(t, s3a, bucket, q, maxCollect)
 				for _, dir := range filer.foldersReadAhead() {
-					folder := strings.TrimPrefix(dir, bucket+"/") + "/"
-					require.True(t, strings.HasPrefix(folder, q.prefix) && folder >= q.keyMarker, "%s is not on the page", folder)
+					key := versionsFolderKey(strings.TrimPrefix(dir, bucket+"/"))
+					require.True(t, strings.HasPrefix(key, q.prefix) && key >= q.keyMarker, "%s is not on the page", key)
 				}
 				most = max(most, filer.most.Load())
 			})
