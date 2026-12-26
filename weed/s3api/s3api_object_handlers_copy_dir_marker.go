@@ -274,7 +274,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		}
 		etag = filer.ETag(updated)
 		copied = updated
-		size = int64(filer.FileSize(updated))
+		size = int64(max(filer.FileSize(updated), uint64(len(updated.Content))))
 		return s3err.ErrNone
 	}
 	var code s3err.ErrorCode
