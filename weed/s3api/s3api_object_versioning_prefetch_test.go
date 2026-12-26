@@ -1,0 +1,170 @@
+package s3api
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+)
+
+// slowListFiler takes a moment for each listing, counts those under way, and
+// keeps the folders that were read ahead.
+type slowListFiler struct {
+	*fakeBucketDeleteFiler
+	failReadAhead bool
+
+	listing, most atomic.Int32
+	mu            sync.Mutex
+	readAhead     []string
+}
+
+func (f *slowListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	n := f.listing.Add(1)
+	defer f.listing.Add(-1)
+	for most := f.most.Load(); n > most && !f.most.CompareAndSwap(most, n); most = f.most.Load() {
+	}
+	time.Sleep(time.Millisecond)
+	if req.ChunksAsEtag {
+		f.mu.Lock()
+		f.readAhead = append(f.readAhead, req.Directory)
+		f.mu.Unlock()
+		if f.failReadAhead {
+			return errors.New("connection reset")
+		}
+	}
+	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
+}
+
+func (f *slowListFiler) takeReadAhead() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dirs := f.readAhead
+	f.readAhead = nil
+	return dirs
+}
+
+// versionedTree has keys with versions, delete markers and null versions, keys
+// next to a folder of their name, and a key with more versions than are read
+// ahead.
+func versionedTree(bucket string) map[string][]*filer_pb.Entry {
+	tree := map[string][]*filer_pb.Entry{}
+	addFolder := func(dir, name string) string {
+		tree[dir] = append(tree[dir], &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1}})
+		return dir + "/" + name
+	}
+	addVersions := func(dir, key string, count int) {
+		tree[dir] = append(tree[dir], versionedDir(key, fmt.Sprintf("%s-%03d", key, count-1)))
+		for i := range count {
+			tree[dir+"/"+key+s3_constants.VersionsFolder] = append(tree[dir+"/"+key+s3_constants.VersionsFolder],
+				versionFile(fmt.Sprintf("%s-%03d", key, i), i%5 == 4))
+		}
+	}
+	addNull := func(dir, key string) {
+		tree[dir] = append(tree[dir], &filer_pb.Entry{Name: key, Attributes: &filer_pb.FuseAttributes{Mtime: 1, FileSize: 3}})
+	}
+	addFolder(bucket, s3_constants.MultipartUploadsFolder)
+	for i := range 90 {
+		key := fmt.Sprintf("k%02d", i)
+		switch {
+		case i == 40:
+			addVersions(bucket, key, 70)
+		case i%9 == 3:
+			addNull(bucket, key)
+			addVersions(bucket, key, 2)
+		case i%9 == 5:
+			sub := addFolder(bucket, key)
+			for j := range 40 {
+				addVersions(sub, fmt.Sprintf("s%02d", j), 1+j%3)
+			}
+			addNull(addFolder(sub, "t"), "null")
+			addVersions(bucket, key, 1)
+		default:
+			addVersions(bucket, key, 1+i%3)
+		}
+	}
+	addVersions(addFolder(bucket, "k1"), "f", 1)
+	for i := range 40 {
+		addVersions(bucket, fmt.Sprintf("n-%02d", i), 1)
+	}
+	for _, entries := range tree {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	}
+	return tree
+}
+
+type versionsQuery struct{ prefix, delimiter, keyMarker, versionIdMarker string }
+
+// requireSameAsSerialWalk lists with read-ahead and one folder after the other.
+func requireSameAsSerialWalk(t *testing.T, s3a *S3ApiServer, bucket string, q versionsQuery, maxCollect int) {
+	type page struct {
+		versions []interface{}
+		prefixes map[string]bool
+	}
+	ahead, serial := page{prefixes: map[string]bool{}}, page{prefixes: map[string]bool{}}
+	require.NoError(t, s3a.findVersionsRecursively(bucket, "", &ahead.versions, map[string]bool{}, map[string]bool{}, "b",
+		q.prefix, q.keyMarker, q.versionIdMarker, q.delimiter, ahead.prefixes, maxCollect))
+	vc := &versionCollector{s3a: s3a, list: s3a.list, getEntry: s3a.getEntry, bucket: "b",
+		prefix: q.prefix, keyMarker: q.keyMarker, versionIdMarker: q.versionIdMarker, delimiter: q.delimiter,
+		maxCollect: maxCollect, allVersions: &serial.versions, processedObjects: map[string]bool{},
+		seenVersionIds: map[string]bool{}, commonPrefixes: serial.prefixes}
+	require.NoError(t, vc.collectVersions(bucket, ""))
+	require.NotEmpty(t, len(serial.versions)+len(serial.prefixes))
+	require.Equal(t, serial, ahead)
+}
+
+// Reading folders ahead of the walk returns what a walk that lists them one by
+// one does.
+func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
+	const bucket = "/buckets/b"
+	filer := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: versionedTree(bucket)}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+
+	for _, q := range []versionsQuery{
+		{},
+		{prefix: "k0"},
+		{prefix: "k05/s1"},
+		{prefix: "k1/"},
+		{delimiter: "/"},
+		{prefix: "k05/", delimiter: "/"},
+		{delimiter: "0"},
+		{keyMarker: "k40", versionIdMarker: "k40-030"},
+		{keyMarker: "k05/s20", versionIdMarker: "k05/s20-000"},
+		{keyMarker: "n-20", versionIdMarker: "n-20-000"},
+	} {
+		for _, maxCollect := range []int{2, 11, 1001} {
+			t.Run(fmt.Sprintf("%+v/%d", q, maxCollect), func(t *testing.T) {
+				filer.takeReadAhead()
+				requireSameAsSerialWalk(t, s3a, bucket, q, maxCollect)
+				for _, dir := range filer.takeReadAhead() {
+					folder := strings.TrimPrefix(dir, bucket+"/") + "/"
+					require.True(t, strings.HasPrefix(folder, q.prefix) && folder >= q.keyMarker, "%s is not on the page", folder)
+				}
+			})
+		}
+	}
+	require.Greater(t, filer.most.Load(), int32(1), "folders were listed one at a time")
+}
+
+// The walk's own listings fail over to another filer, the read-ahead does not:
+// when a filer fails it, the walk lists the rest of the page itself.
+func TestListObjectVersionsStopsReadingAheadWhenAReadFails(t *testing.T) {
+	const bucket = "/buckets/b"
+	filer := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: versionedTree(bucket)}, failReadAhead: true}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+
+	requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
+	failed := len(filer.takeReadAhead())
+	require.Positive(t, failed)
+	require.LessOrEqual(t, failed, 2*listPrefetchWorkers)
+}
