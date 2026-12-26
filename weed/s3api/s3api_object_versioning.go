@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	s3_constants "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -615,7 +616,17 @@ type versionCollector struct {
 	maxKey           string
 	// prefetch reads the folders of a page ahead of the walk, which enters them
 	// one at a time. nil: each folder is listed when the walk gets there.
-	prefetch *listPrefetcher
+	prefetch      *listPrefetcher
+	prefetchFiler pb.ServerAddress
+}
+
+// readAhead returns the prefetcher while its filer is the one the walk's own
+// listings use. They fail over and leave a filer; nothing waits for it then.
+func (vc *versionCollector) readAhead() *listPrefetcher {
+	if vc.prefetch == nil || vc.s3a.getFilerAddress() != vc.prefetchFiler {
+		return nil
+	}
+	return vc.prefetch
 }
 
 // descends reports whether the walk lists a folder: any that holds versions, and
@@ -628,7 +639,7 @@ func (vc *versionCollector) descends(entry *filer_pb.Entry) bool {
 // listFolder lists a folder from its start or after startFrom.
 func (vc *versionCollector) listFolder(dir, prefix, startFrom string, inclusive bool, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
 	request := &filer_pb.ListEntriesRequest{Directory: dir, Prefix: prefix, StartFromFileName: startFrom, Limit: limit}
-	if entries, limit, ok := vc.prefetch.take(request); ok {
+	if entries, limit, ok := vc.readAhead().take(request); ok {
 		return entries, uint32(len(entries)) < limit, nil
 	}
 	return vc.list(dir, prefix, startFrom, inclusive, limit)
@@ -1094,17 +1105,13 @@ func (s3a *S3ApiServer) findVersionsRecursively(currentPath, relativePath string
 		commonPrefixes:   commonPrefixes,
 	}
 
-	// A filer that is known to fail is skipped by the walk's own listings.
-	if s3a.filerClient != nil && s3a.filerClient.ShouldSkipUnhealthyFiler(s3a.filerClient.GetCurrentFiler()) {
-		return vc.collectVersions(currentPath, relativePath)
-	}
-
 	walked := false
 	var walkErr error
+	vc.prefetchFiler = s3a.getFilerAddress()
 	// The walk's own listings fail over by themselves. The read-ahead stays with one
 	// filer, and must neither run the walk again on another nor count for the filer
 	// when the walk had to leave it.
-	clientErr := s3a.withCurrentFiler(false, func(client filer_pb.SeaweedFilerClient) error {
+	clientErr := s3a.withFiler(vc.prefetchFiler, false, func(client filer_pb.SeaweedFilerClient) error {
 		vc.prefetch = newListPrefetcher(context.Background(), client, uint16(maxCollect-1), vc.descends)
 		defer vc.prefetch.close()
 		walked = true
@@ -1148,7 +1155,7 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				continue
 			}
 			if folder := path.Join(relativePath, entry.Name) + "/"; strings.HasPrefix(folder, vc.prefix) && folder >= vc.keyMarker {
-				vc.prefetch.add(currentPath + "/" + entry.Name)
+				vc.readAhead().add(currentPath + "/" + entry.Name)
 			}
 		}
 

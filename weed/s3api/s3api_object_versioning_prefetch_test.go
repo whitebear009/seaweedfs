@@ -176,8 +176,8 @@ func TestListObjectVersionsStopsReadingAheadWhenAReadFails(t *testing.T) {
 }
 
 // A page that another filer answered does not count for the filer it started on,
-// and a filer that is known to fail is not asked to read ahead.
-func TestListObjectVersionsReadAheadHeedsFilerHealth(t *testing.T) {
+// and that one is not asked to read ahead.
+func TestListObjectVersionsReadAheadLeavesAFailedFiler(t *testing.T) {
 	const bucket = "/buckets/b"
 	tree := versionedTree(bucket)
 	for _, failures := range []int{2, 3} {
@@ -193,9 +193,7 @@ func TestListObjectVersionsReadAheadHeedsFilerHealth(t *testing.T) {
 
 			requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
 			require.True(t, s3a.filerClient.ShouldSkipUnhealthyFiler(address))
-			if failures == 3 {
-				require.Empty(t, down.foldersReadAhead())
-			}
+			require.Empty(t, down.foldersReadAhead())
 		})
 	}
 }
