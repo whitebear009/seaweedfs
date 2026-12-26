@@ -66,7 +66,8 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object string) (*filer_pb.
 }
 
 // copyToDirectoryMarker copies source onto a "dir/" key as a PUT of its bytes
-// would store them, with the metadata the copy resolved.
+// would store them, with the metadata the copy resolved. The chunks of an SSE-C
+// object are not read, as by UploadPartCopy; a marker holds its bytes inline.
 func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Request, source *filer_pb.Entry, metadata map[string][]byte, mime, bucket, object string, t time.Time) {
 	var data []byte
 	size := int64(filer.FileSize(source))

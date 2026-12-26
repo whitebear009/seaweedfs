@@ -329,7 +329,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// A "dir/" key is kept as the directory's own entry, which holds a marker's
 	// inline body but not an object's data: only what fits a marker is copied
 	// onto one.
-	if strings.HasSuffix(dstObject, "/") && (inReservedDirectory(strings.Trim(dstObject, "/")) ||
+	if strings.HasSuffix(dstObject, "/") && (sameDestination || inReservedDirectory(strings.Trim(dstObject, "/")) ||
 		entry.IsInRemoteOnly() || filer.FileSize(entry) > maxDirectoryMarkerContentSize) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
 		return
