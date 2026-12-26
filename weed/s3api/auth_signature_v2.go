@@ -280,7 +280,8 @@ func matchesResourceV2(r *http.Request, resource string, matches func(resource s
 			return false
 		}
 	}
-	return matches(resource) || len(resource) > 1 && strings.LastIndex(resource, "/") == 0 && matches(resource+"/")
+	bucketOnly := len(resource) > 1 && strings.LastIndex(resource, "/") == 0 && !strings.Contains(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	return matches(resource) || bucketOnly && matches(resource+"/")
 }
 
 // holdsSignedKeyV2 reports whether a response override reads as a further signed key

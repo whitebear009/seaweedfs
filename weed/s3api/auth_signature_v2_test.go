@@ -572,6 +572,7 @@ func TestSignatureV2SignsTheResourceAsClientsDo(t *testing.T) {
 		{"/bucket/", "/bucket", s3err.ErrSignatureDoesNotMatch},
 		{"/bucket?versioning", "/bucket/", s3err.ErrSignatureDoesNotMatch},
 		{"/bucket/key", "/bucket/key/", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket%2Fkey", "/bucket%2Fkey/", s3err.ErrSignatureDoesNotMatch},
 		{"/", "//", s3err.ErrSignatureDoesNotMatch},
 		{"/bucket/key" + disposition, `/bucket/key?response-content-disposition=attachment; filename="R&D 1.txt"`, s3err.ErrNone},
 		{"/bucket/key" + disposition + "&versionId=v1", `/bucket/key?response-content-disposition=attachment; filename="R&D 1.txt"&versionId=v1`, s3err.ErrNone},
