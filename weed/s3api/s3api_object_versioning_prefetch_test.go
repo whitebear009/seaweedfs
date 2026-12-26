@@ -3,6 +3,7 @@ package s3api
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -20,7 +23,7 @@ import (
 // keeps the folders that were read ahead.
 type slowListFiler struct {
 	*fakeBucketDeleteFiler
-	failReadAhead bool
+	down, failReadAhead bool
 
 	listing, most atomic.Int32
 	mu            sync.Mutex
@@ -33,6 +36,9 @@ func (f *slowListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fil
 	for most := f.most.Load(); n > most && !f.most.CompareAndSwap(most, n); most = f.most.Load() {
 	}
 	time.Sleep(time.Millisecond)
+	if f.down {
+		return status.Error(codes.Unavailable, "filer unavailable")
+	}
 	if req.ChunksAsEtag {
 		f.mu.Lock()
 		f.readAhead = append(f.readAhead, req.Directory)
@@ -44,12 +50,10 @@ func (f *slowListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fil
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
 
-func (f *slowListFiler) takeReadAhead() []string {
+func (f *slowListFiler) foldersReadAhead() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	dirs := f.readAhead
-	f.readAhead = nil
-	return dirs
+	return slices.Clone(f.readAhead)
 }
 
 // versionedTree has keys with versions, delete markers and null versions, keys
@@ -125,10 +129,8 @@ func requireSameAsSerialWalk(t *testing.T, s3a *S3ApiServer, bucket string, q ve
 // one does.
 func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 	const bucket = "/buckets/b"
-	filer := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: versionedTree(bucket)}}
-	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
-	s3a.option.BucketsPath = "/buckets"
-
+	tree := versionedTree(bucket)
+	most := int32(0)
 	for _, q := range []versionsQuery{
 		{},
 		{prefix: "k0"},
@@ -143,16 +145,20 @@ func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 	} {
 		for _, maxCollect := range []int{2, 11, 1001} {
 			t.Run(fmt.Sprintf("%+v/%d", q, maxCollect), func(t *testing.T) {
-				filer.takeReadAhead()
+				// A filer of its own: a cancelled read may reach it after the page.
+				filer := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}
+				s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+				s3a.option.BucketsPath = "/buckets"
 				requireSameAsSerialWalk(t, s3a, bucket, q, maxCollect)
-				for _, dir := range filer.takeReadAhead() {
+				for _, dir := range filer.foldersReadAhead() {
 					folder := strings.TrimPrefix(dir, bucket+"/") + "/"
 					require.True(t, strings.HasPrefix(folder, q.prefix) && folder >= q.keyMarker, "%s is not on the page", folder)
 				}
+				most = max(most, filer.most.Load())
 			})
 		}
 	}
-	require.Greater(t, filer.most.Load(), int32(1), "folders were listed one at a time")
+	require.Greater(t, most, int32(1), "folders were listed one at a time")
 }
 
 // The walk's own listings fail over to another filer, the read-ahead does not:
@@ -164,7 +170,22 @@ func TestListObjectVersionsStopsReadingAheadWhenAReadFails(t *testing.T) {
 	s3a.option.BucketsPath = "/buckets"
 
 	requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
-	failed := len(filer.takeReadAhead())
+	failed := len(filer.foldersReadAhead())
 	require.Positive(t, failed)
 	require.LessOrEqual(t, failed, 2*listPrefetchWorkers)
+}
+
+// A page that another filer answered does not count for the filer it started on.
+func TestListObjectVersionsReadAheadKeepsAFilersFailures(t *testing.T) {
+	const bucket = "/buckets/b"
+	tree := versionedTree(bucket)
+	down := startFakeFiler(t, &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}, down: true})
+	s3a := newFailoverTestServer(t, down, startFakeFiler(t, &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.filerClient.RecordFilerFailure(down)
+	s3a.filerClient.RecordFilerFailure(down)
+	require.Equal(t, down, s3a.filerClient.GetCurrentFiler())
+
+	requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
+	require.True(t, s3a.filerClient.ShouldSkipUnhealthyFiler(down))
 }

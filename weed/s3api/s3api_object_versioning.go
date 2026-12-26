@@ -1096,9 +1096,10 @@ func (s3a *S3ApiServer) findVersionsRecursively(currentPath, relativePath string
 
 	walked := false
 	var walkErr error
-	// The walk reports its own errors: run again on another filer, it would
-	// collect the versions twice. Its listings fail over by themselves.
-	clientErr := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	// The walk's own listings fail over by themselves. The read-ahead stays with one
+	// filer, and must neither run the walk again on another nor count for the filer
+	// when the walk had to leave it.
+	clientErr := s3a.withCurrentFiler(false, func(client filer_pb.SeaweedFilerClient) error {
 		vc.prefetch = newListPrefetcher(context.Background(), client, uint16(maxCollect-1), vc.descends)
 		defer vc.prefetch.close()
 		walked = true

@@ -41,11 +41,16 @@ func (s3a *S3ApiServer) withFilerClient(ctx context.Context, streamingMode bool,
 
 	// Fallback to direct connection if filerClient not initialized
 	// This should only happen during initialization or testing
+	return s3a.withCurrentFiler(streamingMode, fn)
+}
+
+// withCurrentFiler runs fn on the current filer, with no failover and no record of
+// how the filer did.
+func (s3a *S3ApiServer) withCurrentFiler(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 	return pb.WithGrpcClient(context.Background(), streamingMode, s3a.randomClientId, func(grpcConnection *grpc.ClientConn) error {
 		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken))
 		return fn(client)
 	}, s3a.getFilerAddress().ToGrpcAddress(), false, s3a.option.GrpcDialOption)
-
 }
 
 // withFilerClientFailover runs fn against preferred (if set) first, then the
