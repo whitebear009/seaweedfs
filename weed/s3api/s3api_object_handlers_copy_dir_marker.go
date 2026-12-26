@@ -28,7 +28,7 @@ import (
 // that entry in place. Once versioning has been configured, the key may also name
 // an object stored as a version, and the copy keeps the object path.
 func isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, srcVersioningState, dstBucket, dstObject string) bool {
-	return srcBucket == dstBucket && srcObject == dstObject && srcVersionId == "" &&
+	return srcBucket == dstBucket && srcObject == dstObject && (srcVersionId == "" || srcVersionId == "null") &&
 		strings.HasSuffix(srcObject, "/") && strings.Trim(srcObject, "/") != "" &&
 		srcVersioningState == "" && !inReservedDirectory(strings.Trim(srcObject, "/"))
 }
@@ -164,7 +164,7 @@ var directoryMarkerEncryptionHeaders = []string{
 // another way is not implemented. File-system clients such as s3fs change a
 // directory's mode, owner and times this way; before, the copy failed with
 // NoSuchKey because the source is a directory.
-func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, dstPolicyReq *http.Request, bucket, object string, replaceMeta, replaceTagging, requestsEncryption bool, t time.Time) {
+func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, dstPolicyReq *http.Request, bucket, object, versionId string, replaceMeta, replaceTagging, requestsEncryption bool, t time.Time) {
 	// The marker is found the way its HEAD and DELETE find it.
 	key := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
 	parentDir, _ := util.FullPath(s3a.bucketDir(bucket) + "/" + key).DirAndName()
@@ -190,7 +190,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			// A file there, or data of the key without the slash: no marker.
 			return s3err.ErrNoSuchKey
 		}
-		if errCode := s3a.recheckCopySourcePolicy(r, bucket, object, "", current.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
+		if errCode := s3a.recheckCopySourcePolicy(r, bucket, object, versionId, current.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
 		// Whether the copy changes anything is decided on the first read: after a

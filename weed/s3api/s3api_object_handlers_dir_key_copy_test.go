@@ -135,6 +135,7 @@ func TestCopyFromDirectoryMarker(t *testing.T) {
 		"to a marker in a versioned bucket": {versioning: s3_constants.VersioningEnabled, destination: "r/", wantColor: "blue"},
 		"as the null version":               {versioning: s3_constants.VersioningEnabled, source: "?versionId=null", destination: "r/", wantColor: "blue"},
 		"to itself replacing metadata":      {destination: "d/", wantColor: "red", headers: replace},
+		"to itself as the null version":     {source: "?versionId=null", destination: "d/", wantColor: "red", headers: replace},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s3a, filer, _ := newHeaderTestServer(t, tc.versioning)

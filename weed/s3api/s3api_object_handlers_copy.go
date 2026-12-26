@@ -302,7 +302,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// A "dir/" key names the marker kept on the directory's own entry; a copy
 	// onto itself updates that marker in place.
 	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, srcVersioningState, dstBucket, dstObject) {
-		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, replaceMeta, replaceTagging, requestsEncryption, t)
+		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, replaceMeta, replaceTagging, requestsEncryption, t)
 		return
 	}
 
