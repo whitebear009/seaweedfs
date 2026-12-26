@@ -292,6 +292,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		Name: s3notification.EventObjectCreatedCopy, Bucket: bucket, Key: object,
 		Size: size, ETag: etag, LogTsNs: logTsNs,
 	})
+	setCopySourceVersionId(w, versionId)
 	setEtag(w, etag)
 	s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
 	writeSuccessResponseXML(w, r, CopyObjectResult{
