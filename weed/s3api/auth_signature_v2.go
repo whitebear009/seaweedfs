@@ -276,7 +276,7 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 // The bucket of a path "/bucket" may also be signed as "/bucket/", as boto3 does.
 func matchesResourceV2(r *http.Request, resource string, matches func(resource string) bool) bool {
 	for key, values := range r.URL.Query() {
-		if strings.HasPrefix(key, responseOverridePrefix) && slices.ContainsFunc(values, holdsSignedKeyV2) {
+		if strings.HasPrefix(key, responseOverridePrefix) && slices.Contains(resourceList, key) && slices.ContainsFunc(values, holdsSignedKeyV2) {
 			return false
 		}
 	}
