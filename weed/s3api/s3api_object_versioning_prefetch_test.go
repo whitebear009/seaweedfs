@@ -36,9 +36,6 @@ func (f *slowListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fil
 	for most := f.most.Load(); n > most && !f.most.CompareAndSwap(most, n); most = f.most.Load() {
 	}
 	time.Sleep(time.Millisecond)
-	if f.down {
-		return status.Error(codes.Unavailable, "filer unavailable")
-	}
 	if req.ChunksAsEtag {
 		f.mu.Lock()
 		f.readAhead = append(f.readAhead, req.Directory)
@@ -46,6 +43,9 @@ func (f *slowListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fil
 		if f.failReadAhead {
 			return errors.New("connection reset")
 		}
+	}
+	if f.down {
+		return status.Error(codes.Unavailable, "filer unavailable")
 	}
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
@@ -175,17 +175,27 @@ func TestListObjectVersionsStopsReadingAheadWhenAReadFails(t *testing.T) {
 	require.LessOrEqual(t, failed, 2*listPrefetchWorkers)
 }
 
-// A page that another filer answered does not count for the filer it started on.
-func TestListObjectVersionsReadAheadKeepsAFilersFailures(t *testing.T) {
+// A page that another filer answered does not count for the filer it started on,
+// and a filer that is known to fail is not asked to read ahead.
+func TestListObjectVersionsReadAheadHeedsFilerHealth(t *testing.T) {
 	const bucket = "/buckets/b"
 	tree := versionedTree(bucket)
-	down := startFakeFiler(t, &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}, down: true})
-	s3a := newFailoverTestServer(t, down, startFakeFiler(t, &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}))
-	s3a.option.BucketsPath = "/buckets"
-	s3a.filerClient.RecordFilerFailure(down)
-	s3a.filerClient.RecordFilerFailure(down)
-	require.Equal(t, down, s3a.filerClient.GetCurrentFiler())
+	for _, failures := range []int{2, 3} {
+		t.Run(fmt.Sprintf("%d failures", failures), func(t *testing.T) {
+			down := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}, down: true}
+			address := startFakeFiler(t, down)
+			s3a := newFailoverTestServer(t, address, startFakeFiler(t, &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}))
+			s3a.option.BucketsPath = "/buckets"
+			for range failures {
+				s3a.filerClient.RecordFilerFailure(address)
+			}
+			require.Equal(t, address, s3a.filerClient.GetCurrentFiler())
 
-	requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
-	require.True(t, s3a.filerClient.ShouldSkipUnhealthyFiler(down))
+			requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
+			require.True(t, s3a.filerClient.ShouldSkipUnhealthyFiler(address))
+			if failures == 3 {
+				require.Empty(t, down.foldersReadAhead())
+			}
+		})
+	}
 }

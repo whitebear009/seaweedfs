@@ -1094,6 +1094,11 @@ func (s3a *S3ApiServer) findVersionsRecursively(currentPath, relativePath string
 		commonPrefixes:   commonPrefixes,
 	}
 
+	// A filer that is known to fail is skipped by the walk's own listings.
+	if s3a.filerClient != nil && s3a.filerClient.ShouldSkipUnhealthyFiler(s3a.filerClient.GetCurrentFiler()) {
+		return vc.collectVersions(currentPath, relativePath)
+	}
+
 	walked := false
 	var walkErr error
 	// The walk's own listings fail over by themselves. The read-ahead stays with one
