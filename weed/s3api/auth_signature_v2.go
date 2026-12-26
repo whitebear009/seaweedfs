@@ -25,6 +25,8 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/mail"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -193,27 +195,11 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
-
-	// Extract signatures from both auth headers
-	v2Signature := ""
-	expectedV2Signature := ""
-
-	// Extract signature from request header
-	if idx := strings.LastIndex(v2Auth, ":"); idx != -1 {
-		v2Signature = v2Auth[idx+1:]
-	}
-
-	// Extract signature from expected auth header
-	// This should always succeed if signatureV2 is working correctly
-	if idx := strings.LastIndex(expectedAuth, ":"); idx != -1 {
-		expectedV2Signature = expectedAuth[idx+1:]
-	} else {
-		// This indicates a bug in signatureV2 function
-		return nil, s3err.ErrSignatureDoesNotMatch
-	}
-
-	if !compareSignatureV2(v2Signature, expectedV2Signature) {
+	signature := v2Auth[strings.LastIndex(v2Auth, ":")+1:]
+	if !matchesResourceV2(resource, func(resource string) bool {
+		expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
+		return compareSignatureV2(signature, expectedAuth[strings.LastIndex(expectedAuth, ":")+1:])
+	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
 	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
@@ -276,8 +262,9 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	expectedSignature := preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires)
-	if !compareSignatureV2(signature, expectedSignature) {
+	if !matchesResourceV2(resource, func(resource string) bool {
+		return compareSignatureV2(signature, preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires))
+	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
 	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
@@ -285,7 +272,12 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	return identity, s3err.ErrNone
 }
 
-// validateV2AuthHeader validates AWS Signature Version '2' authentication header.
+// matchesResourceV2 reports whether the signature matches for resource. The
+// bucket of a path "/bucket" may also be signed as "/bucket/", as boto3 does.
+func matchesResourceV2(resource string, matches func(resource string) bool) bool {
+	return matches(resource) || len(resource) > 1 && strings.LastIndex(resource, "/") == 0 && matches(resource+"/")
+}
+
 // encodedResourceV2 returns the request path with the virtual-hosted bucket
 // prefixed, as signature V2 signs it.
 func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string, s3err.ErrorCode) {
@@ -299,6 +291,7 @@ func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string,
 	return "/" + bucket + r.URL.EscapedPath(), s3err.ErrNone
 }
 
+// validateV2AuthHeader validates AWS Signature Version '2' authentication header.
 func validateV2AuthHeader(v2Auth string) (accessKey string, errCode s3err.ErrorCode) {
 	if v2Auth == "" {
 		return "", s3err.ErrAuthHeaderEmpty
@@ -415,7 +408,7 @@ func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
 	keyval := make(map[string][]string)
 	for _, query := range queries {
 		key, val, _ := strings.Cut(query, "=")
-		keyval[key] = append(keyval[key], val)
+		keyval[key] = append(keyval[key], signedValueV2(val))
 	}
 
 	// Every value of a repeated key is signed: handlers read the first one.
@@ -437,6 +430,22 @@ func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
 
 	// If queries are present then the canonicalized resource is set to encodedResource + "?" + strings.Join(canonicalQueries, "&")
 	return encodedResource + "?" + strings.Join(canonicalQueries, "&")
+}
+
+// signedValueV2 returns the value of a query key as signature V2 signs it, without
+// the escapes of the URL. One that would read as a further signed key then, such as
+// "x&versionId=1", stays escaped, so it does not pass for the two keys.
+func signedValueV2(escaped string) string {
+	value, err := url.QueryUnescape(escaped)
+	if err != nil {
+		return escaped
+	}
+	for _, further := range strings.Split(value, "&")[1:] {
+		if key, _, _ := strings.Cut(further, "="); slices.Contains(resourceList, key) {
+			return escaped
+		}
+	}
+	return value
 }
 
 // canonicalizedAmzHeadersV2 - canonicalize the x-amz-* headers for signature V2.
