@@ -148,7 +148,7 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 		siblingNo bool
 	}{
 		{name: "lookup", file: plainFile, lookupErr: true},
-		{name: "version list", file: plainFile},
+		{name: "null version", file: plainFile},
 		{name: "latest scan", file: versionedFile, siblingNo: true},
 	}
 	for _, tc := range cases {
@@ -158,7 +158,7 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 				if tc.siblingNo {
 					sibling = versionedDir("a", "")
 				}
-				failedSiblingList := false
+				failed := false
 				var versions []interface{}
 				vc := &versionCollector{
 					s3a:              &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}},
@@ -175,8 +175,8 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 							}
 							return []*filer_pb.Entry{sibling}, true, nil
 						case "/buckets/b/a.versions":
-							if !tc.lookupErr && !failedSiblingList {
-								failedSiblingList = true
+							if tc.siblingNo && !failed {
+								failed = true
 								return nil, false, readErr
 							}
 							return []*filer_pb.Entry{versionFile("a1", false)}, true, nil
@@ -187,6 +187,10 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 					getEntry: func(dir, name string) (*filer_pb.Entry, error) {
 						if name == "a" { // no pointer says which one is current
 							return tc.file, nil
+						}
+						if name == "v_null" && !tc.lookupErr && !failed {
+							failed = true
+							return nil, readErr
 						}
 						require.Equal(t, "a.versions", name)
 						if tc.lookupErr {
@@ -280,7 +284,8 @@ func TestListObjectVersionsSiblingPastAnICUSortedPage(t *testing.T) {
 }
 
 // collectListedVersions lists a folder that holds entries, in that order, a
-// page of pageSize at a time, and returns the IsLatest of each key:version.
+// page of pageSize at a time, and returns the IsLatest of each key:version, and
+// how many entries of the folder were looked up besides.
 func collectListedVersions(t *testing.T, entries []*filer_pb.Entry, pageSize int) (latest map[string]bool, lookups int) {
 	t.Helper()
 	var versions []interface{}
@@ -294,6 +299,9 @@ func collectListedVersions(t *testing.T, entries []*filer_pb.Entry, pageSize int
 			return rest[:min(len(rest), pageSize)], len(rest) <= pageSize, nil
 		},
 		getEntry: func(dir, name string) (*filer_pb.Entry, error) {
+			if name == "v_null" {
+				return nil, filer_pb.ErrNotFound
+			}
 			lookups++
 			for _, e := range entries {
 				if e.Name == name {

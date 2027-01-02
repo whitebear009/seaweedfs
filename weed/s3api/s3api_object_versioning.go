@@ -1090,17 +1090,15 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	}
 	if versionsDirEntry != nil && !hasVersionMeta {
 		// .versions exists but file has no version metadata - check for null version in .versions
-		versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsDirEntry)
+		nullFile, err := vc.getEntry(currentPath+"/"+versionsEntryName, vc.s3a.getVersionFileName("null"))
 		if err != nil && !isFilerNotFound(err) {
 			return err
 		}
-		for _, v := range versions {
-			if v.VersionId == "null" {
-				// Null version exists in .versions, skip this file
-				vc.processedObjects[objectKey] = true
-				vc.processedObjects[normalizedObjectKey] = true
-				return nil
-			}
+		if versionIdFromEntry(nullFile) == "null" {
+			// Null version exists in .versions, skip this file
+			vc.processedObjects[objectKey] = true
+			vc.processedObjects[normalizedObjectKey] = true
+			return nil
 		}
 	}
 
@@ -1403,13 +1401,54 @@ func pointsToAnotherKey(getEntry func(dir, name string) (*filer_pb.Entry, error)
 	return versionIdFromEntry(file) == "", nil
 }
 
-// getObjectVersionList returns all versions of a specific object.
+// versionOrder tells whether a .versions folder is listed in the order of a page, from the
+// latest version to the oldest. So it is with ids of the new format. Those of the old one
+// sort the other way, and before them, and a store can list in an order of its own.
+type versionOrder struct {
+	latestVersionId string // what the folder names as the latest version
+	nullIsLatest    bool   // or the null object is it, and none of the files
+	lastFile        string
+	files, versions int
+	broken          bool
+}
+
+// see is for each file in turn, with an empty id for the object of another key.
+func (o *versionOrder) see(file, versionId string) {
+	if file <= o.lastFile {
+		o.broken = true
+	}
+	o.lastFile = file
+	o.files++
+	if versionId == "" {
+		return
+	}
+	isFirst := o.versions == 0
+	o.versions++
+	if versionId != "null" && !isNewFormatVersionId(versionId) || isFirst && !o.nullIsLatest && versionId != o.latestVersionId {
+		o.broken = true
+	}
+}
+
+func (o *versionOrder) holds() bool {
+	return o.versions > 0 && o.files >= fewestFilesListed && !o.broken
+}
+
+// fewestFilesListed is how many files tell that the names ascend. It is not by chance then.
+const fewestFilesListed = 32
+
+// getObjectVersionList returns the versions of an object that the page can have, and those
+// that had to be read to find them. That is all of them, unless their files are listed in
+// the order of the page: then none before its marker, and none after its end.
 // versionsEntry is the object's .versions directory entry, which every caller
 // already holds from listing the parent directory - re-fetching it here would
 // cost one extra filer round-trip per object listed.
 // Uses pagination to handle objects with more than 1000 versions
 func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *filer_pb.Entry) ([]*ObjectVersion, error) {
 	var versions []*ObjectVersion
+	isMarker := vc.keyMarker != "" && object == vc.keyMarker
+	if isMarker && (vc.versionIdMarker == "" || vc.versionIdMarker == "null") {
+		return versions, nil // the pages before had all of them
+	}
 
 	// A nil entry means the .versions directory is absent: no versions, the
 	// same empty result the internal lookup used to produce.
@@ -1430,13 +1469,21 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 	seenVersionIds := make(map[string]bool)
 	versionsDir := bucketDir + "/" + versionsObjectPath
 
-	// Paginate through all version files in the .versions directory
+	// Paginate through the version files in the .versions directory
 	startFrom := ""
-	const pageSize = 1000
-	totalEntries := 0
+	pageSize := uint32(1001) // maxCollect is not more
+	if vc.maxCollect > 0 {
+		pageSize = min(pageSize, uint32(max(vc.maxCollect, fewestFilesListed)))
+	}
+	limit := pageSize
+	if isMarker {
+		limit = fewestFilesListed
+	}
+	order := versionOrder{latestVersionId: latestVersionId, nullIsLatest: latestVersionId == "" && nullVersionIsLatest(versionsEntry)}
+	totalEntries, onPage := 0, 0
 
 	for {
-		entries, isLast, err := vc.listFolder(versionsDir, "", startFrom, false, pageSize)
+		entries, isLast, err := vc.listFolder(versionsDir, "", startFrom, false, limit)
 		if err != nil {
 			glog.Warningf("getObjectVersionList: failed to list version files in %s: %v", versionsDir, err)
 			return nil, err
@@ -1450,11 +1497,15 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 			startFrom = entry.Name
 
 			versionId := versionIdFromEntry(entry)
+			order.see(entry.Name, versionId)
 			if versionId == "" {
 				if entry.Name == pointedFile {
 					latestVersionId = ""
 				}
 				continue // the object of a key below this folder
+			}
+			if !vc.shouldSkipVersionForMarker(object, versionId) {
+				onPage++
 			}
 
 			// Check for duplicate version IDs and skip if already seen
@@ -1499,6 +1550,15 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 		if isLast || len(entries) == 0 {
 			break
 		}
+		if order.holds() {
+			if vc.maxCollect > 0 && onPage >= vc.maxCollect {
+				break
+			}
+			if marker := vc.s3a.getVersionFileName(vc.versionIdMarker); isMarker && isNewFormatVersionId(vc.versionIdMarker) && marker > startFrom {
+				startFrom = marker
+			}
+		}
+		limit = pageSize
 	}
 
 	pointed := seenVersionIds[latestVersionId]
