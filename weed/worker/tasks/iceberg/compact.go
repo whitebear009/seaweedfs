@@ -711,6 +711,9 @@ func (h *Handler) compactPass(
 		}
 	}
 
+	if cutShort {
+		return "", nil, ctx.Err()
+	}
 	if totalMerged == 0 {
 		settled = true
 		if binFailure != nil {

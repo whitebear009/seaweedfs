@@ -723,11 +723,17 @@ func TestCompactSpatialTiersHoldsAfterAnError(t *testing.T) {
 	if !tierEligible(t, client, setup, tierTestConfig) {
 		t.Fatal("not eligible")
 	}
+	// while it reads the files of its only merge
 	stopped, stop := context.WithCancel(context.Background())
-	fs.beforeCreate = func(*fakeFilerServer, *filer_pb.CreateEntryRequest) { stop() }
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name == "s05.parquet" {
+			stop()
+		}
+	}
 	if _, _, err := NewHandler(nil).compactDataFiles(stopped, client, setup.BucketName, setup.tablePath(), tierTestConfig, nil); err == nil {
 		t.Fatal("a stopped run ended well")
 	}
+	fs.beforeLookup = nil
 	if !tierEligible(t, client, setup, tierTestConfig) {
 		t.Error("not eligible after the worker was stopped")
 	}
