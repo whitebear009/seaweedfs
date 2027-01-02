@@ -130,6 +130,9 @@ The script requires a running Minikube profile, `seaweedfs-podman-smoke` by
 default (set `MINIKUBE_PROFILE` to use another). It installs the chart from
 `k8s/charts/seaweedfs` unless `SEAWEEDFS_CHART` points elsewhere, and forwards
 the S3 port to `127.0.0.1:${SEAWEEDFS_LOCAL_PORT:-8333}`. It creates the namespace and Helm
-resources if needed, but does not delete the cluster, release, or Terraform
-resources. It applies the example automatically; use only a disposable test
-cluster and review the local example state before any manual cleanup.
+resources if needed, but does not delete the cluster, release, or OpenTofu
+resources. It builds the provider locally, uses it through a development
+override, which needs no `tofu init`, applies the example, and checks for drift.
+The local example state persists and contains a generated access key. Use only
+a disposable test cluster, protect the state file, and review a destroy plan
+before manually removing resources.

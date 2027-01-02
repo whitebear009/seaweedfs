@@ -2,7 +2,8 @@ package seaweedfs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -315,19 +316,23 @@ func (r *bucketConfigurationResource) refresh(ctx context.Context, state *bucket
 }
 
 func decodeBucketConfiguration(raw string, value any) error {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
+	dec := jsontext.NewDecoder(strings.NewReader(raw))
+	if err := jsonv2.UnmarshalDecode(
+		dec,
+		value,
+		jsonv2.MatchCaseInsensitiveNames(true),
+		jsonv2.RejectUnknownMembers(true),
+	); err != nil {
 		return fmt.Errorf("decode JSON configuration: %w", err)
 	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return errors.New("configuration must contain exactly one JSON value")
 	}
 	return nil
 }
 
 func encodeBucketConfiguration(value any) (string, error) {
-	encoded, err := json.Marshal(value)
+	encoded, err := jsonv2.Marshal(value)
 	if err != nil {
 		return "", fmt.Errorf("encode bucket configuration: %w", err)
 	}
@@ -377,11 +382,11 @@ func normalizeBucketConfigurationForComparison(normalize func(string) (string, e
 	if err != nil {
 		return "", err
 	}
-	normalized, err := json.Marshal(omitEmptyJSONLists(omitNullJSONValues(value)))
+	normalized, err := marshalSorted(omitEmptyJSONLists(omitNullJSONValues(value)))
 	if err != nil {
 		return "", err
 	}
-	return string(normalized), nil
+	return normalized, nil
 }
 
 func omitEmptyJSONLists(value any) any {

@@ -2,7 +2,8 @@ package seaweedfs
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -29,16 +30,16 @@ type s3TableNamespace struct {
 }
 
 type s3Table struct {
-	Name             string          `json:"name"`
-	TableARN         string          `json:"tableARN"`
-	Namespace        []string        `json:"namespace"`
-	Format           string          `json:"format"`
-	CreatedAt        time.Time       `json:"createdAt"`
-	ModifiedAt       time.Time       `json:"modifiedAt"`
-	OwnerAccountID   string          `json:"ownerAccountId"`
-	MetadataLocation string          `json:"metadataLocation"`
-	VersionToken     string          `json:"versionToken"`
-	Metadata         json.RawMessage `json:"metadata"`
+	Name             string         `json:"name"`
+	TableARN         string         `json:"tableARN"`
+	Namespace        []string       `json:"namespace"`
+	Format           string         `json:"format"`
+	CreatedAt        time.Time      `json:"createdAt"`
+	ModifiedAt       time.Time      `json:"modifiedAt"`
+	OwnerAccountID   string         `json:"ownerAccountId"`
+	MetadataLocation string         `json:"metadataLocation"`
+	VersionToken     string         `json:"versionToken"`
+	Metadata         jsontext.Value `json:"metadata"`
 	Tags             map[string]string
 }
 
@@ -46,7 +47,7 @@ func (c *iamClient) S3TablesRequest(ctx context.Context, method, requestPath str
 	bodyString := ""
 	contentType := ""
 	if body != nil {
-		encoded, err := json.Marshal(body)
+		encoded, err := jsonv2.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("encode S3 Tables request: %w", err)
 		}
@@ -62,7 +63,7 @@ func (c *iamClient) S3TablesRequest(ctx context.Context, method, requestPath str
 		return err
 	}
 	if out != nil && len(response) > 0 {
-		if err := json.Unmarshal(response, out); err != nil {
+		if err := jsonv2.Unmarshal(response, out); err != nil {
 			return fmt.Errorf("decode S3 Tables response: %w", err)
 		}
 	}
@@ -130,11 +131,11 @@ func (c *iamClient) DeleteS3TableNamespace(ctx context.Context, bucketARN, names
 	return nil
 }
 
-func (c *iamClient) CreateS3Table(ctx context.Context, bucketARN, namespace, name, format string, metadata json.RawMessage, tags map[string]string) (s3Table, error) {
+func (c *iamClient) CreateS3Table(ctx context.Context, bucketARN, namespace, name, format string, metadata jsontext.Value, tags map[string]string) (s3Table, error) {
 	request := struct {
 		Name     string            `json:"name"`
 		Format   string            `json:"format"`
-		Metadata json.RawMessage   `json:"metadata,omitempty"`
+		Metadata jsontext.Value    `json:"metadata,omitzero"`
 		Tags     map[string]string `json:"tags,omitempty"`
 	}{Name: name, Format: format, Metadata: metadata, Tags: tags}
 	var response struct {

@@ -2,7 +2,7 @@ package seaweedfs
 
 import (
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -186,7 +186,7 @@ func (r *bucketQuotaResource) put(ctx context.Context, model bucketQuotaResource
 	if model.QuotaBytes.ValueInt64() < 0 {
 		return fmt.Errorf("quota_bytes must not be negative")
 	}
-	configuration, err := json.Marshal(bucketQuotaConfiguration{
+	configuration, err := jsonv2.Marshal(bucketQuotaConfiguration{
 		QuotaSize:    model.QuotaBytes.ValueInt64(),
 		QuotaUnit:    "B",
 		QuotaEnabled: model.Enabled.ValueBool(),
@@ -212,7 +212,7 @@ func (r *bucketQuotaResource) refresh(ctx context.Context, state *bucketQuotaRes
 	}
 
 	var configuration bucketQuotaConfiguration
-	if err := json.Unmarshal(response, &configuration); err != nil {
+	if err := jsonv2.Unmarshal(response, &configuration); err != nil {
 		diags.AddError("Failed to decode bucket quota", err.Error())
 		return false
 	}

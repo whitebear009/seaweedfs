@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -263,6 +264,85 @@ func TestTableMetadataEqualIgnoresOmittedRequiredFalse(t *testing.T) {
 	changed := `{"iceberg":{"schema":{"fields":[{"name":"id","type":"long"},{"name":"ts","type":"timestamp"}]}}}`
 	if tableMetadataEqual(configured, changed) {
 		t.Fatal("expected a required flag change to compare different")
+	}
+}
+
+func TestTableMetadataEqualIgnoresServerGeneratedFields(t *testing.T) {
+	t.Parallel()
+
+	configured := `{"iceberg":{"schema":{"fields":[{"name":"order_id","type":"long","required":true}]}}}`
+	remote := `{"fullMetadata":{"format-version":2,"last-column-id":1},"iceberg":{"schema":{"fields":[{"name":"order_id","type":"long","required":true}]},"tableUuid":"table-id"}}`
+	if !tableMetadataEqual(configured, remote) {
+		t.Fatal("expected server-generated table metadata to compare equal")
+	}
+
+	changed := `{"iceberg":{"schema":{"fields":[{"name":"order_id","type":"string","required":true}]}}}`
+	if tableMetadataEqual(changed, remote) {
+		t.Fatal("expected a configured schema change to compare different")
+	}
+}
+
+func TestEquivalentTableMetadataPlansConfiguredServerFields(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, stored, planned string
+		keepsState            bool
+	}{
+		{"fullMetadata changed", `{"fullMetadata":{"format-version":1}}`, `{"fullMetadata":{"format-version":2}}`, false},
+		{"fullMetadata added", `{"iceberg":{}}`, `{"iceberg":{},"fullMetadata":{"format-version":2}}`, false},
+		{"fullMetadata omitted", `{"iceberg":{},"fullMetadata":{"format-version":2}}`, `{"iceberg":{}}`, true},
+		{"fullMetadata reordered", `{"fullMetadata":{"a":1,"b":2}}`, `{"fullMetadata":{"b":2,"a":1}}`, true},
+		{"tableUuid changed", `{"iceberg":{"tableUuid":"a"}}`, `{"iceberg":{"tableUuid":"b"}}`, false},
+		{"tableUuid omitted", `{"iceberg":{"tableUuid":"a"}}`, `{"iceberg":{}}`, true},
+	} {
+		req := planmodifier.StringRequest{StateValue: types.StringValue(tc.stored), PlanValue: types.StringValue(tc.planned)}
+		resp := planmodifier.StringResponse{PlanValue: req.PlanValue}
+		equivalentTableMetadata{}.PlanModifyString(context.Background(), req, &resp)
+		want := tc.planned
+		if tc.keepsState {
+			want = tc.stored
+		}
+		if resp.PlanValue.ValueString() != want {
+			t.Errorf("%s: planned %s, want %s", tc.name, resp.PlanValue.ValueString(), want)
+		}
+	}
+}
+
+func TestS3TableRefreshIgnoresCommittedFullMetadata(t *testing.T) {
+	t.Parallel()
+
+	configured := `{"fullMetadata":{"last-sequence-number":0}}`
+	state := s3TableResourceModel{Metadata: types.StringValue(configured)}
+	var diagnostics diag.Diagnostics
+	(&s3TableResource{}).setState(context.Background(), &state, s3Table{
+		Metadata: []byte(`{"fullMetadata":{"last-sequence-number":7}}`),
+	}, &diagnostics)
+	if diagnostics.HasError() || state.Metadata.ValueString() != configured {
+		t.Fatalf("metadata = %s, %v, want the configured document", state.Metadata.ValueString(), diagnostics)
+	}
+}
+
+func TestCreateS3TableSendsEmptyMetadataObject(t *testing.T) {
+	for _, tc := range []struct{ metadata, want string }{
+		{"{}", `{"name":"t","format":"LANCE","metadata":{}}`},
+		{"", `{"name":"t","format":"LANCE"}`},
+	} {
+		var body []byte
+		client := testIAMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ = io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{}`))
+		})
+		var metadata []byte
+		if tc.metadata != "" {
+			metadata = []byte(tc.metadata)
+		}
+		if _, err := client.CreateS3Table(context.Background(), "arn", "ns", "t", "LANCE", metadata, nil); err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != tc.want {
+			t.Errorf("request = %s, want %s", body, tc.want)
+		}
 	}
 }
 

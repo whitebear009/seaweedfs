@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -461,7 +461,7 @@ func parseAPIError(status int, data []byte) error {
 		Type    string `json:"__type"`
 		Message string `json:"message"`
 	}
-	if jsonErr := json.Unmarshal(data, &jsonAPIError); jsonErr == nil && (jsonAPIError.Code != "" || jsonAPIError.Type != "") {
+	if jsonErr := jsonv2.Unmarshal(data, &jsonAPIError); jsonErr == nil && (jsonAPIError.Code != "" || jsonAPIError.Type != "") {
 		if jsonAPIError.Code == "" {
 			jsonAPIError.Code = jsonAPIError.Type
 		}

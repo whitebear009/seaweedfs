@@ -1,20 +1,37 @@
 package seaweedfs
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"strings"
 )
 
+// anyWithNumber is an unmarshal option that retains the raw text of JSON
+// numbers when the target type is any.
+// This preserves full integer precision for values beyond 2^53.
+var anyWithNumber = jsonv2.WithUnmarshalers(
+	jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, v *any) error {
+		if dec.PeekKind() != '0' {
+			return errors.ErrUnsupported // not a number — fall through to default
+		}
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		*v = jsontext.Value(tok.String())
+		return nil
+	}),
+)
+
 func decodeJSONValue(raw string) (any, error) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.UseNumber()
+	dec := jsontext.NewDecoder(strings.NewReader(raw))
 	var value any
-	if err := decoder.Decode(&value); err != nil {
+	if err := jsonv2.UnmarshalDecode(dec, &value, anyWithNumber); err != nil {
 		return nil, err
 	}
-	if _, err := decoder.Token(); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("invalid JSON: unexpected data after the top-level value")
 	}
 	return value, nil
@@ -25,13 +42,7 @@ func normalizeJSONString(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-
-	normalized, err := json.Marshal(value)
-	if err != nil {
-		return "", err
-	}
-
-	return string(normalized), nil
+	return marshalSorted(value)
 }
 
 func policiesSemanticallyEqual(a string, b string) bool {
@@ -40,7 +51,6 @@ func policiesSemanticallyEqual(a string, b string) bool {
 	if errA == nil && errB == nil {
 		return na == nb
 	}
-
 	return strings.TrimSpace(a) == strings.TrimSpace(b)
 }
 
@@ -98,11 +108,25 @@ func normalizePolicyDocument(raw string) (string, error) {
 			}
 		}
 	}
-	normalized, err := json.Marshal(value)
+	normalized, err := marshalSorted(value)
 	if err != nil {
 		return "", err
 	}
-	return string(normalized), nil
+	return normalized, nil
+}
+
+// marshalSorted marshals v to JSON with object keys sorted alphabetically,
+// matching the behaviour of encoding/json v1 which always sorted map keys.
+func marshalSorted(v any) (string, error) {
+	raw, err := jsonv2.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	val := jsontext.Value(raw)
+	if err := val.Format(jsontext.ReorderRawObjects(true)); err != nil {
+		return "", err
+	}
+	return string(val), nil
 }
 
 func omitNullJSONValues(value any) any {
