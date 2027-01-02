@@ -1471,7 +1471,8 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 
 	// Paginate through the version files in the .versions directory
 	startFrom := ""
-	pageSize := uint32(1001) // maxCollect is not more
+	const mostFilesListed = 1001 // maxCollect is not more
+	pageSize := uint32(mostFilesListed)
 	if vc.maxCollect > 0 {
 		pageSize = min(pageSize, uint32(max(vc.maxCollect, fewestFilesListed)))
 	}
@@ -1557,6 +1558,8 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 			if marker := vc.s3a.getVersionFileName(vc.versionIdMarker); isMarker && isNewFormatVersionId(vc.versionIdMarker) && marker > startFrom {
 				startFrom = marker
 			}
+		} else if order.files >= fewestFilesListed {
+			pageSize = mostFilesListed // all of them are read
 		}
 		limit = pageSize
 	}

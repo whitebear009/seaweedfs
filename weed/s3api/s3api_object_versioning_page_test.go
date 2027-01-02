@@ -21,9 +21,11 @@ type versionFolders struct {
 	order   func(a, b string) int
 	sorted  map[string]bool // the folders that are in this order by now
 	listed  map[string]int  // the entries handed over from each folder
+	lists   int             // the listings of all folders
 }
 
 func (f *versionFolders) list(dir, prefix, startFrom string, inclusive bool, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
+	f.lists++
 	order := byName
 	if strings.HasSuffix(dir, s3_constants.VersionsFolder) {
 		order = f.order
@@ -218,4 +220,22 @@ func TestAPageOfVersionsReadsNoOthers(t *testing.T) {
 	if len(allVersions) != 0 || f.listed[dir] != 0 {
 		t.Errorf("behind the key: %d versions, and %d were read: %v", len(allVersions), f.listed[dir], slices.Collect(maps.Keys(f.listed)))
 	}
+}
+
+// A page that has to read all versions does not do it in listings as small as itself.
+func TestASmallPageReadsAllVersionsInLargeListings(t *testing.T) {
+	folder := versionedDir("a", newVersionId(2999, false))
+	dir := "/buckets/b/" + folder.Name
+	f := &versionFolders{folders: map[string][]*filer_pb.Entry{"/buckets/b": {folder}}, order: byName, sorted: map[string]bool{}, listed: map[string]int{}}
+	for s := range 3000 {
+		f.folders[dir] = append(f.folders[dir], versionFile(newVersionId(s, false), false))
+	}
+	got := f.pages(t, 500, func(page int) {
+		if f.listed[dir] != 3000 || f.lists > 6 {
+			t.Errorf("page %d read %d versions in %d listings", page, f.listed[dir], f.lists)
+		}
+		clear(f.listed)
+		f.lists = 0
+	})
+	require.Len(t, got, 3000)
 }
