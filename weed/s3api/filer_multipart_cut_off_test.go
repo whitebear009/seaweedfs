@@ -338,7 +338,24 @@ func TestCompletionThatWasCutOffKeepsWhatCameLater(t *testing.T) {
 // the same second. The version got its later stamp when it was marked noncurrent.
 func TestCompletionSentAgainKeepsNullVersionThatReplacedIt(t *testing.T) {
 	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
-	for name, stored := range map[string]func(time.Time, int64) []*filer.Entry{"null version": storedNullVersionOf, "delete marker": storedNullMarkerOf} {
+	for name, write := range map[string]func(t *testing.T, mtime int64){
+		"null version": func(t *testing.T, mtime int64) {
+			null := &filer_pb.Entry{Name: "a.bin", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Mtime: mtime, Crtime: mtime},
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+			if _, err := patchAnswer(c.s3a.objectTxnOnFiler(t.Context(), c.s3a.objectWriteOwner("bkt", "a.bin"), &filer_pb.ObjectTransactionRequest{
+				LockKey:   "/buckets/bkt/a.bin",
+				RouteKey:  c.s3a.objectRouteKey("bkt", "a.bin"),
+				Mutations: append([]*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: "/buckets/bkt", Entry: null}}, c.s3a.suspendedNullFinalize("bkt", "a.bin")...),
+			})); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"delete marker": func(t *testing.T, mtime int64) {
+			if _, code, settled := c.s3a.routedSuspendedDelete(t.Context(), c.s3a.objectWriteOwner("bkt", "a.bin"), "bkt", "a.bin", false, false, nil); code != s3err.ErrNone || !settled {
+				t.Fatalf("delete = %v, settled %v", code, settled)
+			}
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
 			c.t = t
 			c.store.restore(t, c.staged)
@@ -346,12 +363,11 @@ func TestCompletionSentAgainKeepsNullVersionThatReplacedIt(t *testing.T) {
 				t.Fatalf("completion = %v", code)
 			}
 			_, ofUpload := c.ofUpload()
-			version := c.find(c.versions.Child(ofUpload[0]))
-			c.insert(stored(version.Mtime, version.CommitTsNs+1)...)
-			version.Extended[s3_constants.ExtNoncurrentSinceNsKey] = []byte("1")
-			version.CommitTsNs += 2
-			c.insert(version)
+			write(t, c.find(c.versions.Child(ofUpload[0])).Mtime.Unix())
 			folder := c.find(c.versions)
+			if c.latest() == ofUpload[0] || len(c.find(c.versions.Child(ofUpload[0])).Extended[s3_constants.ExtNoncurrentSinceNsKey]) == 0 {
+				t.Fatalf("the version was not replaced: %v", folder.Extended)
+			}
 
 			if _, code := c.complete(); code != s3err.ErrNoSuchUpload {
 				t.Errorf("completion = %v, want NoSuchUpload", code)
