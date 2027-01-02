@@ -171,6 +171,8 @@ func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 		{keyMarker: "k05/s20", versionIdMarker: "k05/s20-000"},
 		{keyMarker: "n-20", versionIdMarker: "n-20-000"},
 		{keyMarker: "k40.a"},
+		{keyMarker: "k40"},
+		{keyMarker: "k40", versionIdMarker: "null"},
 	} {
 		for _, maxCollect := range []int{2, 11, 1001} {
 			t.Run(fmt.Sprintf("%+v/%d", q, maxCollect), func(t *testing.T) {
@@ -184,6 +186,9 @@ func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 				for _, dir := range filer.foldersReadAhead() {
 					key := versionsFolderKey(strings.TrimPrefix(dir, bucket+"/"))
 					require.True(t, strings.HasPrefix(key, q.prefix) && key >= q.keyMarker, "%s is not on the page", key)
+					if q.versionIdMarker == "" || q.versionIdMarker == "null" {
+						require.NotEqual(t, q.keyMarker, key, "the pages before had all versions of the key")
+					}
 				}
 				most = max(most, filer.most.Load())
 			})

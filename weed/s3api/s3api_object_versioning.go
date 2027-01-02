@@ -1229,6 +1229,9 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 			key := folder + "/"
 			if isHistoryFolder(entry, vc.unversioned) {
 				key = versionsFolderKey(folder)
+				if vc.shouldSkipVersionForMarker(key, "null") {
+					continue // the pages before had all of its versions
+				}
 			}
 			if strings.HasPrefix(key, vc.prefix) && key >= vc.keyMarker {
 				vc.readAhead().add(currentPath + "/" + entry.Name)
@@ -1446,7 +1449,7 @@ const fewestFilesListed = 32
 func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *filer_pb.Entry) ([]*ObjectVersion, error) {
 	var versions []*ObjectVersion
 	isMarker := vc.keyMarker != "" && object == vc.keyMarker
-	if isMarker && (vc.versionIdMarker == "" || vc.versionIdMarker == "null") {
+	if vc.shouldSkipVersionForMarker(object, "null") {
 		return versions, nil // the pages before had all of them
 	}
 
