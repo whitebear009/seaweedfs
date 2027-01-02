@@ -333,7 +333,7 @@ impl Store {
             let effective_free = if max == 0 {
                 i64::MAX // unlimited
             } else {
-                // Go formula: currentFreeCount = (MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()
+                // Go formula: currentFreeCount = (MaxVolumeCount - LocalVolumesLen()) * DataShardsCount - EcShardCount()
                 //             currentFreeCount /= DataShardsCount
                 let free_count = (max - loc.slots_taken() as i64) * DATA_SHARDS_COUNT as i64
                     - loc.ec_shard_count() as i64;
@@ -393,7 +393,10 @@ impl Store {
                 i64::MAX
             } else {
                 let mut free_slots = max - loc.slots_taken() as i64;
-                if replace_vid.is_some_and(|vid| loc.find_volume(vid).is_some()) {
+                if replace_vid
+                    .and_then(|vid| loc.find_volume(vid))
+                    .is_some_and(|v| !v.has_remote_file())
+                {
                     free_slots += 1;
                 }
                 let free_count =
@@ -1277,7 +1280,7 @@ impl Store {
                 let unclaimed =
                     loc.min_free_space.available_space(free, all) as i64 - unused_space as i64;
 
-                let vol_count = loc.volumes_len() as i32;
+                let vol_count = loc.local_volumes_len() as i32;
                 let loc_ec_shards = loc.ec_shard_count();
                 let ec_equivalent = loc_ec_shards
                     .div_ceil(crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT)
@@ -3911,6 +3914,109 @@ mod tests {
         let selected =
             store.find_free_location_predicate(|loc| loc.disk_type == DiskType::HardDrive, None);
         assert_eq!(selected, Some(0));
+    }
+
+    fn move_to_remote_tier(store: &Store, vid: VolumeId) {
+        let (_, volume) = store.find_volume(vid).unwrap();
+        volume
+            .update_remote_files(|files| {
+                files.push(crate::storage::volume::PbRemoteFile {
+                    backend_type: "s3".to_string(),
+                    backend_id: "slots".to_string(),
+                    key: format!("volumes/{vid}.dat"),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+    }
+
+    // The master gives a server another volume for each one whose .dat is in a remote tier.
+    // The server has to take it. Mirrors Go's TestTieredVolumesLeaveTheirSlots.
+    #[test]
+    fn test_tiered_volumes_leave_their_slots() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                2,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(0.0),
+                Vec::new(),
+            )
+            .unwrap();
+        let add = |store: &mut Store, vid| {
+            store.add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+        };
+        let hdd = |loc: &DiskLocation| loc.disk_type == DiskType::HardDrive;
+        let require_free = |store: &Store, volumes: i64| {
+            let loc = &store.locations[0];
+            assert_eq!(ec_free_shard_count(loc, 10), volumes * 10);
+            assert_eq!(loc.free_volume_count() as i64, volumes);
+            assert_eq!(
+                store.find_free_location_predicate(hdd, None).is_some(),
+                volumes > 0
+            );
+        };
+        add(&mut store, 1).unwrap();
+        add(&mut store, 2).unwrap();
+        require_free(&store, 0);
+        assert!(add(&mut store, 3).is_err());
+
+        move_to_remote_tier(&store, VolumeId(1));
+        require_free(&store, 1);
+        add(&mut store, 3).unwrap();
+        require_free(&store, 0);
+        assert!(add(&mut store, 4).is_err());
+
+        // a copy gets the slot of the volume that it replaces, if that has one
+        let for_copy_of = |vid| store.find_free_location_predicate(hdd, Some(VolumeId(vid)));
+        assert_eq!(for_copy_of(2), Some(0));
+        assert_eq!(for_copy_of(1), None);
+    }
+
+    // Without -max, the limit is what the disk has room for. The master adds the volumes in a
+    // remote tier to it, so they must not be in there already.
+    #[test]
+    fn test_limit_by_disk_size_is_without_tiered_volumes() {
+        let _g = FAKE_DISK_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                3,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        for vid in [1, 2, 3] {
+            store
+                .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        // Room for 9.5 volumes above the 1% floor.
+        let limit = 1024 * MIB;
+        FAKE_ALL.store(100 * limit, Ordering::Relaxed);
+        FAKE_FREE.store(limit + limit * 19 / 2, Ordering::Relaxed);
+        store.disk_stats_of = fake_disk_stats;
+        store.volume_size_limit.store(limit, Ordering::Relaxed);
+        store.locations[0].original_max_volume_count = 0;
+
+        let room = |store: &Store| {
+            store.maybe_adjust_volume_max();
+            store.locations[0].max_volume_count.load(Ordering::Relaxed)
+        };
+        assert_eq!(room(&store), 9);
+        for vid in [1, 2] {
+            move_to_remote_tier(&store, VolumeId(vid));
+            assert_eq!(room(&store), 9);
+        }
     }
 
     // VolumeCopy picks a disk before deleting the replica it replaces, so only

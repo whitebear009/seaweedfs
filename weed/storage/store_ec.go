@@ -222,13 +222,13 @@ func ecFreeShardCount(loc *DiskLocation, dataShardCount int) int32 {
 	maxVolumeCount := atomic.LoadInt32(&loc.MaxVolumeCount)
 	if maxVolumeCount <= 0 {
 		const unlimitedFree = int32(1 << 30)
-		used := int32(loc.VolumesLen())*int32(dataShardCount) + int32(loc.EcShardCount())
+		used := int32(loc.LocalVolumesLen())*int32(dataShardCount) + int32(loc.EcShardCount())
 		if used >= unlimitedFree {
 			return 1
 		}
 		return unlimitedFree - used
 	}
-	free := (maxVolumeCount - int32(loc.VolumesLen())) * int32(dataShardCount)
+	free := (maxVolumeCount - int32(loc.LocalVolumesLen())) * int32(dataShardCount)
 	free -= int32(loc.EcShardCount())
 	if free < 0 {
 		return 0

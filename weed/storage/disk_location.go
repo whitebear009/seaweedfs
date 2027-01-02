@@ -791,6 +791,8 @@ func (l *DiskLocation) VolumesLen() int {
 	return len(l.volumes)
 }
 
+// LocalVolumesLen counts the volumes that take a slot of the location's MaxVolumeCount. Those
+// whose .dat is in a remote tier take none; the master reckons the same way.
 func (l *DiskLocation) LocalVolumesLen() int {
 	l.volumesLock.RLock()
 	defer l.volumesLock.RUnlock()

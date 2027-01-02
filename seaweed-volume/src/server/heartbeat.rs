@@ -1821,7 +1821,7 @@ fn build_heartbeat_with_ec_status(
         let disk_type_str = loc.disk_type.to_string();
         let mut effective_max_count = loc.max_volume_count.load(Ordering::Relaxed);
         if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.is_read_only() {
-            let used_slots = loc.volumes_len() as i32
+            let used_slots = loc.local_volumes_len() as i32
                 + loc
                     .ec_shard_count()
                     .div_ceil(crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT)
@@ -2475,6 +2475,48 @@ mod tests {
         );
     }
 
+    // The master adds the volumes in a remote tier to the limit itself. Counted here as well,
+    // they were free slots on a full disk.
+    #[test]
+    fn test_build_heartbeat_low_disk_has_no_slots_for_tiered_volumes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                vec![],
+            )
+            .unwrap();
+        for vid in [7, 8, 9] {
+            store
+                .add_volume(VolumeId(vid), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        let (_, volume) = store.find_volume(VolumeId(7)).unwrap();
+        volume
+            .update_remote_files(|files| {
+                files.push(crate::storage::volume::PbRemoteFile {
+                    backend_type: "s3".to_string(),
+                    backend_id: "archive".to_string(),
+                    key: "volumes/7.dat".to_string(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        store.locations[0]
+            .is_disk_space_low
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+        assert_eq!(heartbeat.volumes.len(), 3);
+        assert_eq!(heartbeat.disk_tags[0].max_volume_count, 2);
+    }
+
     #[test]
     fn test_build_heartbeat_low_disk_volume_reports_can_delete() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2858,7 +2900,7 @@ mod tests {
 
         assert_eq!(heartbeat.volumes.len(), 1);
         assert_eq!(heartbeat.volumes[0].disk_id, 0);
-        assert_eq!(heartbeat.max_volume_counts[&disk_type], 1);
+        assert_eq!(heartbeat.max_volume_counts[&disk_type], 0); // the volume is remote
         assert_eq!(
             READ_ONLY_VOLUME_GAUGE
                 .with_label_values(&[collection, READ_ONLY_LABEL_IS_READ_ONLY])

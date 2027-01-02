@@ -1119,9 +1119,18 @@ impl DiskLocation {
         self.volumes_in_creation.load(Ordering::Relaxed)
     }
 
+    /// Number of volumes that take a slot of `max_volume_count`. Those whose .dat is in a
+    /// remote tier take none; the master reckons the same way. Mirrors Go's LocalVolumesLen.
+    pub fn local_volumes_len(&self) -> usize {
+        self.volumes
+            .values()
+            .filter(|v| !v.has_remote_file())
+            .count()
+    }
+
     /// Slots that volumes have, including those that are being created.
     pub fn slots_taken(&self) -> usize {
-        self.volumes_len() + self.volumes_in_creation()
+        self.local_volumes_len() + self.volumes_in_creation()
     }
 
     /// Number of local volumes of `collection` that still take writes: not
@@ -1159,14 +1168,14 @@ impl DiskLocation {
 
     /// Number of free volume slots.
     /// Matches Go's FindFreeLocation formula:
-    ///   free = ((MaxVolumeCount - VolumesLen()) * DataShardsCount - EcShardCount()) / DataShardsCount
+    ///   free = ((MaxVolumeCount - LocalVolumesLen()) * DataShardsCount - EcShardCount()) / DataShardsCount
     pub fn free_volume_count(&self) -> i32 {
         if self.is_read_only() {
             return 0;
         }
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
         let max = self.max_volume_count.load(Ordering::Relaxed);
-        let free_count = (max as i64 - self.volumes.len() as i64) * DATA_SHARDS_COUNT as i64
+        let free_count = (max as i64 - self.local_volumes_len() as i64) * DATA_SHARDS_COUNT as i64
             - self.ec_shard_count() as i64;
         let effective_free = free_count / DATA_SHARDS_COUNT as i64;
         if effective_free > 0 {

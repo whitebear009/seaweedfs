@@ -375,9 +375,9 @@ func (s *Store) FindFreeLocation(filterFn func(location *DiskLocation) bool, rep
 		if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 			continue
 		}
-		currentFreeCount := atomic.LoadInt32(&location.MaxVolumeCount) - int32(location.VolumesLen())
+		currentFreeCount := atomic.LoadInt32(&location.MaxVolumeCount) - int32(location.LocalVolumesLen())
 		if replace != 0 {
-			if _, found := location.FindVolume(replace); found {
+			if v, found := location.FindVolume(replace); found && !v.HasRemoteFile() {
 				currentFreeCount++
 			}
 		}
@@ -591,7 +591,7 @@ func (s *Store) hasFreeDiskLocation(location *DiskLocation) bool {
 	}
 
 	// Check if current volume count is below the maximum
-	return int64(location.VolumesLen()) < int64(maxVolumeCount)
+	return int64(location.LocalVolumesLen()) < int64(maxVolumeCount)
 }
 
 func (s *Store) VolumeInfos() (allStats []*VolumeInfo) {
@@ -1759,7 +1759,7 @@ func (s *Store) MaybeAdjustVolumeMax() (hasChanges bool) {
 			unusedSpace := diskLocation.UnUsedSpace(volumeSizeLimit)
 			// Free space under -volume.minFreeSpace is not available for new volumes.
 			unclaimedSpaces := int64(diskLocation.MinFreeSpace.AvailableSpace(diskStatus.Free, diskStatus.All)) - int64(unusedSpace)
-			volCount := diskLocation.VolumesLen()
+			volCount := diskLocation.LocalVolumesLen()
 			ecShardCount := diskLocation.EcShardCount()
 			maxVolumeCount := int32(volCount) + int32((ecShardCount+erasure_coding.DataShardsCount-1)/erasure_coding.DataShardsCount)
 			// One slot per full volume that fits in the unclaimed space.
