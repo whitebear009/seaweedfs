@@ -890,3 +890,41 @@ func TestDeleteOfAVersionDoesNotReadTheOthers(t *testing.T) {
 	remove(names[2], "")
 	listed("delete of the only version", 2, 2, filer.PaginationSize) // the last one is for what came into it meanwhile
 }
+
+// SQL stores and Cassandra hand over one entry more than they are asked for.
+type oneMoreStore struct {
+	*renameTestStore
+}
+
+func (s *oneMoreStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, inclusive bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
+	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dir, start, inclusive, limit+1, prefix, each)
+}
+
+// The older version id format sorts from the oldest on, so the latest version is behind the others.
+func TestDeleteOfTheLatestVersionInTheOlderFormat(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	rename := newRenameTestStore()
+	for name, store := range map[string]filer.FilerStore{"exact": rename, "one more": &oneMoreStore{rename}} {
+		t.Run(name, func(t *testing.T) {
+			var names []string // from the oldest on
+			for i := range 8 {
+				names = append(names, fmt.Sprintf("v_17%030x", i))
+				rename.entries[dir+"/"+names[i]] = newFileEntry(dir+"/"+names[i], uint64(i+11))
+			}
+			rename.entries[dir] = newDirectoryEntry(dir, 10)
+			rename.entries[dir].Extended = map[string][]byte{key: []byte(names[7])}
+			swapNotificationQueue(t, &captureQueue{})
+			server := &FilerServer{filer: newRenameTestFiler(t, store)}
+			if _, err := server.applyObjectMutation(t.Context(), &filer_pb.ObjectMutation{
+				Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+				Recompute: &filer_pb.Recompute{ScanDir: dir, NameToKey: key, ExcludeName: names[7], OnlyIfCurrentName: names[7]},
+			}, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(findTestEntry(t, rename, dir).Extended[key]); got != names[6] {
+				t.Errorf("latest = %q, want %q", got, names[6])
+			}
+		})
+	}
+}

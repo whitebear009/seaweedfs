@@ -2040,7 +2040,8 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	}
 	// An inverted write normally needs just one entry, and a delete two. Continue
 	// past a legacy prefix or an unrelated child that sorted before the versions.
-	if s3Versions && visited == limit && last != "" && !s3lifecycle.IsInvertedVersionID(chosenID) {
+	// A store may hand over one entry more than the limit.
+	if s3Versions && visited >= limit && last != "" && !s3lifecycle.IsInvertedVersionID(chosenID) {
 		if _, err := fs.filer.StreamListDirectoryEntries(ctx, dir, last, false, math.MaxInt32, "", "", "", visit); err != nil {
 			return nil, err
 		}
