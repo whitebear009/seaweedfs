@@ -28,6 +28,7 @@ const (
 	ExtLatestVersionStorageClassKey = "Seaweed-X-Amz-Latest-Version-Storage-Class"
 	ExtMultipartObjectKey           = "key"
 	ExtMultipartCommitTarget        = "Seaweed-Multipart-Commit-Target"
+	ExtMultipartResumed             = "Seaweed-Multipart-Resumed"
 	ExtMultipartFileMode            = "Seaweed-X-Amz-Multipart-File-Mode"
 	ExtMultipartInitiator           = "Seaweed-X-Amz-Multipart-Initiator"
 	ExtMultipartDefaultRetention    = "Seaweed-X-Amz-Multipart-Default-Retention"
@@ -109,7 +110,7 @@ func IsGatewayAttribute(key string) bool {
 	case ExtAllowEmptyFolders, // a mount sets it on its bucket
 		ExtETagKey: // describes the content, goes when that changes
 		return false
-	case ExtMultipartObjectKey, ExtMultipartCommitTarget, SeaweedFSUploadHeaders:
+	case ExtMultipartObjectKey, ExtMultipartCommitTarget, ExtMultipartResumed, SeaweedFSUploadHeaders:
 		return true
 	}
 	for _, prefix := range gatewayAttributePrefixes {

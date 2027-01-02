@@ -519,9 +519,6 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		return nil, nil, errCode
 	}
 
-	resumeVersion := func(upload *filer_pb.Entry, entries []*filer_pb.Entry) (*multipartCompletionState, *CompleteMultipartUploadResult, s3err.ErrorCode) {
-		return s3a.resumeStoredVersion(r, input, etagOfRequestedParts(completedPartNumbers, completedPartMap), upload, entries)
-	}
 	entries, err := s3a.listUploadEntries(*input.Bucket, *input.Key, uploadDirectory)
 	if isFilerNotFound(err) || err == nil && len(entries) == 0 {
 		// The filer deletes the parts before the upload itself, which can be left.
@@ -530,7 +527,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			glog.Errorf("completeMultipartUpload %s %s error: %v", *input.Bucket, *input.UploadId, uploadErr)
 			return nil, nil, s3err.ErrInternalError
 		}
-		if state, output, code := resumeVersion(upload, nil); output != nil || code != s3err.ErrNone {
+		if state, output, code := s3a.resumeStoredVersion(r, input, completedPartMap, upload, nil); output != nil || code != s3err.ErrNone {
 			return state, output, code
 		}
 	}
@@ -570,7 +567,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	}
 
 	if len(pentry.Extended[s3_constants.ExtMultipartCommitTarget]) > 0 {
-		if state, output, code := resumeVersion(pentry, entries); output != nil || code != s3err.ErrNone {
+		if state, output, code := s3a.resumeStoredVersion(r, input, completedPartMap, pentry, entries); output != nil || code != s3err.ErrNone {
 			return state, output, code
 		}
 	}
@@ -874,7 +871,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 // isUploadOnlyKey reports whether an upload entry key stays off the completed object.
 func isUploadOnlyKey(k string) bool {
 	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator ||
-		k == s3_constants.ExtMultipartDefaultRetention
+		k == s3_constants.ExtMultipartDefaultRetention || k == s3_constants.ExtMultipartResumed
 }
 
 // resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
@@ -1694,9 +1691,9 @@ func (s3a *S3ApiServer) resumePendingSuspendedUpload(r *http.Request, input *s3.
 // off after that: the upload is still there, or the directory of the versions does not name
 // the version as the latest, or is missing. The filer notes the name of the version on the
 // upload before it stores it. Once the upload is gone, and upload is nil, the version counts
-// if it is the newest one. The result is nil if there is no such version, or if it has another
-// ETag than the object of the requested parts.
-func (s3a *S3ApiServer) resumeStoredVersion(r *http.Request, input *s3.CompleteMultipartUploadInput, requestedETag string, upload *filer_pb.Entry, entries []*filer_pb.Entry) (*multipartCompletionState, *CompleteMultipartUploadResult, s3err.ErrorCode) {
+// if it is the newest one. The result is nil if there is no such version, or if it is made of
+// other parts than those of the request.
+func (s3a *S3ApiServer) resumeStoredVersion(r *http.Request, input *s3.CompleteMultipartUploadInput, completedPartMap map[int][]string, upload *filer_pb.Entry, entries []*filer_pb.Entry) (*multipartCompletionState, *CompleteMultipartUploadResult, s3err.ErrorCode) {
 	bucket, object := *input.Bucket, s3_constants.NormalizeObjectKey(*input.Key)
 	if state, err := s3a.getVersioningState(bucket); err != nil {
 		glog.Errorf("completeMultipartUpload: failed to get versioning state for bucket %s: %v", bucket, err)
@@ -1721,75 +1718,116 @@ func (s3a *S3ApiServer) resumeStoredVersion(r *http.Request, input *s3.CompleteM
 		return failed("look for it", err)
 	}
 	if err != nil || version == nil || versionIdFromEntry(version) == "" || string(version.Extended[s3_constants.SeaweedFSUploadId]) != *input.UploadId ||
-		normalizeCompletePartETag(getEtagFromEntry(version)) != requestedETag {
+		!madeOfRequestedParts(version, completedPartMap) {
 		return nil, nil, s3err.ErrNone
 	}
-	folder, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
-	if err != nil && !isObjectEntryMiss(err) {
-		return failed("read its directory", err)
-	}
-	overwritten := namesNewerVersion(folder, version)
-	if name == "" && overwritten {
-		return nil, nil, s3err.ErrNone
-	}
-
 	selected, unmatched, ok := s3a.matchCommittedPartEntries(r.Context(), version, entries)
 	if !ok {
 		return failed("match its parts", errors.New("the manifests cannot be resolved"))
 	}
-	parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
-	err = s3a.ensureObjectParentOn(parentCtx, s3a.uploadFiler(bucket, object), bucket, versionsDir)
-	cancel()
-	if err != nil {
-		return failed("make its directory", err)
+
+	for attempt := 1; ; attempt++ {
+		parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
+		err = s3a.ensureObjectParentOn(parentCtx, s3a.uploadFiler(bucket, object), bucket, versionsDir)
+		cancel()
+		if err != nil {
+			return failed("make its directory", err)
+		}
+		folder, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
+		if err != nil {
+			return failed("read its directory", err)
+		}
+		overwritten, err := s3a.overwrittenSince(bucket, object, folder, version)
+		if err != nil {
+			return failed("read the null version", err)
+		}
+		if name == "" && overwritten {
+			return nil, nil, s3err.ErrNone
+		}
+		uploadsDir := s3a.genUploadsFolder(bucket)
+		mutations := []*filer_pb.ObjectMutation{{
+			// From here on the attempt that stored the version does not take it back.
+			Type:         filer_pb.ObjectMutation_PATCH_EXTENDED,
+			Directory:    uploadsDir,
+			Name:         *input.UploadId,
+			SetExtended:  map[string][]byte{s3_constants.ExtMultipartResumed: []byte("true")},
+			ConditionKey: versionsDir,
+			Condition:    entryUnchanged(folder), // which overwritten goes by
+		}, s3a.removeUploadDirMutation(bucket, *input.UploadId, selected)}
+		if !overwritten {
+			mutations = append(mutations, s3a.latestPointerRecompute(bucket, object, isNewFormatVersionId(versionIdFromEntry(version)), "", true))
+		}
+		resp, err := s3a.objectTxnOnFiler(context.WithoutCancel(r.Context()), s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
+			LockKey:      s3a.toFilerPath(bucket, object),
+			RouteKey:     s3a.objectRouteKey(bucket, object),
+			ConditionKey: versionsDir + "/" + version.Name,
+			Condition:    holdsChunksCondition(version.GetChunks()),
+			Mutations:    mutations,
+		})
+		switch {
+		case err != nil:
+			return failed("transaction", err)
+		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil:
+			return nil, nil, s3err.ErrNone // the version was taken back
+		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && attempt < 5:
+			continue // something was written to the key
+		case resp.Error != "":
+			return failed("transaction", errors.New(resp.Error))
+		}
+		noteObjectCommit(r.Context(), resp.LogTsNs, int64(filer.FileSize(version)))
+		return &multipartCompletionState{
+			objectDir:        versionsDir,
+			objectName:       version.Name,
+			finalParts:       version.Chunks,
+			partEntries:      selected,
+			unrequestedParts: partsWithoutSelection(unmatched, selected),
+			uploadDirRemoved: true,
+		}, s3a.completeMultipartResult(r, input, getEtagFromEntry(version), version), s3err.ErrNone
 	}
-	// At once, and only if the version is still there: the attempt that stored it takes it back
-	// if it fails, as long as it finds the upload.
-	mutations := []*filer_pb.ObjectMutation{s3a.removeUploadDirMutation(bucket, *input.UploadId, selected)}
-	if !overwritten {
-		mutations = append(mutations, s3a.latestPointerRecompute(bucket, object, isNewFormatVersionId(versionIdFromEntry(version)), "", true))
-	}
-	resp, err := s3a.objectTxnOnFiler(context.WithoutCancel(r.Context()), s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
-		LockKey:      s3a.toFilerPath(bucket, object),
-		RouteKey:     s3a.objectRouteKey(bucket, object),
-		ConditionKey: versionsDir + "/" + version.Name,
-		Condition:    holdsChunksCondition(version.GetChunks()),
-		Mutations:    mutations,
-	})
-	switch {
-	case err != nil:
-		return failed("transaction", err)
-	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
-		return nil, nil, s3err.ErrNone
-	case resp.Error != "":
-		return failed("transaction", errors.New(resp.Error))
-	}
-	noteObjectCommit(r.Context(), resp.LogTsNs, int64(filer.FileSize(version)))
-	return &multipartCompletionState{
-		objectDir:        versionsDir,
-		objectName:       version.Name,
-		finalParts:       version.Chunks,
-		partEntries:      selected,
-		unrequestedParts: partsWithoutSelection(unmatched, selected),
-		uploadDirRemoved: true,
-	}, s3a.completeMultipartResult(r, input, getEtagFromEntry(version), version), s3err.ErrNone
 }
 
-// namesNewerVersion reports whether the directory of an object's versions names something as
-// the latest that was stored after version.
-func namesNewerVersion(folder, version *filer_pb.Entry) bool {
-	if nullVersionIsLatest(folder) {
-		return true
-	}
-	switch latest := string(folder.GetExtended()[s3_constants.ExtLatestVersionIdKey]); latest {
-	case "":
+// madeOfRequestedParts reports whether an object was completed from the parts that a request
+// names. It can name several attempts of a part.
+func madeOfRequestedParts(object *filer_pb.Entry, completedPartMap map[int][]string) bool {
+	var parts []multipartPartBoundary
+	if err := json.Unmarshal(object.Extended[s3_constants.SeaweedFSMultipartPartBoundaries], &parts); err != nil || len(parts) != len(completedPartMap) {
 		return false
-	case "null": // a delete marker, whose id does not tell its time
-		mtime, _ := strconv.ParseInt(string(folder.Extended[s3_constants.ExtLatestVersionMtimeKey]), 10, 64)
-		return mtime > version.GetAttributes().GetMtime()
-	default:
-		return compareVersionIds(latest, versionIdFromEntry(version)) < 0
 	}
+	for _, part := range parts {
+		if !slices.ContainsFunc(completedPartMap[part.PartNumber], func(etag string) bool {
+			return normalizeCompletePartETag(etag) == normalizeCompletePartETag(part.ETag)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// overwrittenSince reports whether folder, the directory of an object's versions, names
+// something as the latest that was stored after version.
+func (s3a *S3ApiServer) overwrittenSince(bucket, object string, folder, version *filer_pb.Entry) (bool, error) {
+	latest := string(folder.GetExtended()[s3_constants.ExtLatestVersionIdKey])
+	var null *filer_pb.Entry // its id does not tell its time
+	var err error
+	switch {
+	case nullVersionIsLatest(folder):
+		null, err = s3a.getObjectEntryRoutedByKey(bucket, object)
+	case latest == "null": // a delete marker
+		null, err = s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder), s3a.getVersionFileName("null"))
+	default:
+		return latest != "" && compareVersionIds(latest, versionIdFromEntry(version)) < 0, nil
+	}
+	if err != nil {
+		if isObjectEntryMiss(err) {
+			err = nil
+		}
+		return false, err
+	}
+	// The times are in seconds. The stamp moves when tags are set, too.
+	if nullTime, versionTime := null.GetAttributes().GetMtime(), version.GetAttributes().GetMtime(); nullTime != versionTime {
+		return nullTime > versionTime, nil
+	}
+	return null.GetCommitTsNs() > version.GetCommitTsNs(), nil
 }
 
 // holdsSelectedParts reports whether the attempt of each part that a completion uses is among
@@ -1907,11 +1945,14 @@ func (s3a *S3ApiServer) rollbackMultipartVersion(versionDir, versionFileName str
 	return s3a.rmObject(context.Background(), versionDir, versionFileName, false, false)
 }
 
-// rollbackRoutedVersion is rollbackMultipartVersion on the owner, and only while the upload is
-// there: a completion that was sent again finishes the version it finds, and removes the upload
-// with that. From then on the version is the object.
+// rollbackRoutedVersion is rollbackMultipartVersion on the owner, and only as long as the
+// upload is there and no later attempt has begun to finish the version, and to remove the
+// upload for that (resumeStoredVersion).
 func (s3a *S3ApiServer) rollbackRoutedVersion(owner pb.ServerAddress, bucket, object, uploadID, versionDir, versionFileName string) error {
-	uploadPath, uploadExists := uploadExistsCondition(s3a.genUploadsFolder(bucket) + "/" + uploadID)
+	uploadPath, uploadOpen := uploadExistsCondition(s3a.genUploadsFolder(bucket) + "/" + uploadID)
+	uploadOpen.Clauses = append(uploadOpen.Clauses, &filer_pb.WriteCondition_Clause{
+		Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtMultipartResumed, ExtValue: "true",
+	})
 	resp, err := s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{
 		LockKey:  s3a.toFilerPath(bucket, object),
 		RouteKey: s3a.objectRouteKey(bucket, object),
@@ -1920,7 +1961,7 @@ func (s3a *S3ApiServer) rollbackRoutedVersion(owner pb.ServerAddress, bucket, ob
 			Directory:    versionDir,
 			Name:         versionFileName,
 			ConditionKey: uploadPath,
-			Condition:    uploadExists,
+			Condition:    uploadOpen,
 		}},
 	})
 	if err == nil && resp.Error != "" {
@@ -2813,16 +2854,6 @@ func partAttemptTsNs(entry *filer_pb.Entry) int64 {
 		tsNs = max(tsNs, entry.Attributes.Mtime*int64(time.Second)+int64(entry.Attributes.MtimeNs))
 	}
 	return tsNs
-}
-
-// etagOfRequestedParts is calculateMultipartETag for the parts as the request names them.
-func etagOfRequestedParts(completedPartNumbers []int, completedPartMap map[int][]string) string {
-	entries := make(map[int][]*filer_pb.Entry, len(completedPartNumbers))
-	for _, partNumber := range completedPartNumbers {
-		etags := completedPartMap[partNumber]
-		entries[partNumber] = []*filer_pb.Entry{{Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(normalizeCompletePartETag(etags[len(etags)-1]))}}}
-	}
-	return calculateMultipartETag(entries, completedPartNumbers)
 }
 
 func calculateMultipartETag(partEntries map[int][]*filer_pb.Entry, completedPartNumbers []int) string {

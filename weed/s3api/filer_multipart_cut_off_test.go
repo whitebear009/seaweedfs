@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +77,7 @@ type cutOffCompletion struct {
 	staged    [][]storeChange // the upload
 	commits   [][]storeChange
 	untouched int // how many of commits are from before the completion
+	parts     *CompleteMultipartUpload
 }
 
 func newCutOffCompletion(t *testing.T, versioning string) *cutOffCompletion {
@@ -91,6 +91,7 @@ func newCutOffCompletion(t *testing.T, versioning string) *cutOffCompletion {
 		Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("5eb63bbbe01eeed093cb22bb8f5acdc3")},
 	})
 	c.staged = slices.Clone(store.commits)
+	_, c.parts = completionOfU1()
 	return c
 }
 
@@ -133,8 +134,7 @@ func (c *cutOffCompletion) insert(entries ...*filer.Entry) {
 }
 
 func (c *cutOffCompletion) complete() (*CompleteMultipartUploadResult, s3err.ErrorCode) {
-	_, parts := completionOfU1()
-	return c.completeWith(parts)
+	return c.completeWith(c.parts)
 }
 
 func (c *cutOffCompletion) completeWith(parts *CompleteMultipartUpload) (*CompleteMultipartUploadResult, s3err.ErrorCode) {
@@ -191,14 +191,45 @@ func storedVersionOf(id string) []*filer.Entry {
 	}}
 }
 
+// storedNullVersionOf returns what a PUT leaves while versioning is suspended.
+func storedNullVersionOf(mtime time.Time, commitTsNs int64) []*filer.Entry {
+	return []*filer.Entry{{
+		FullPath: "/buckets/bkt/a.bin" + s3_constants.VersionsFolder,
+		Attr:     filer.Attr{Mode: os.ModeDir | 0755, Mtime: mtime, Crtime: mtime},
+		Extended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+	}, {
+		FullPath:   "/buckets/bkt/a.bin",
+		Attr:       filer.Attr{Mode: 0644, Mtime: mtime, Crtime: mtime},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+		CommitTsNs: commitTsNs,
+	}}
+}
+
+// storedNullMarkerOf returns what a DELETE leaves while versioning is suspended.
+func storedNullMarkerOf(mtime time.Time, commitTsNs int64) []*filer.Entry {
+	return []*filer.Entry{{
+		FullPath: "/buckets/bkt/a.bin" + s3_constants.VersionsFolder,
+		Attr:     filer.Attr{Mode: os.ModeDir | 0755, Mtime: mtime, Crtime: mtime},
+		Extended: map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("null"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
+			s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true")},
+	}, {
+		FullPath:   "/buckets/bkt/a.bin" + s3_constants.VersionsFolder + "/v_null",
+		Attr:       filer.Attr{Mode: 0644, Mtime: mtime, Crtime: mtime},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")},
+		CommitTsNs: commitTsNs,
+	}}
+}
+
 // A filer that is killed while it completes an upload leaves what it has committed until then.
 // The client asks again, and the object is there, whatever that is.
 func TestCompletionThatWasCutOffIsFinished(t *testing.T) {
 	object := []*filer.Entry{{FullPath: "/buckets/bkt/a.bin", Attr: filer.Attr{Mode: 0644, Mtime: time.Now(), Crtime: time.Now()}}}
 	version, versionOfOldFormat := storedVersionOf(generateVersionId(true)), storedVersionOf(generateVersionId(false))
+	nullVersion, nullMarker := storedNullVersionOf(time.Now().Add(-time.Minute), 1), storedNullMarkerOf(time.Now().Add(-time.Minute), 1)
 	for versioning, before := range map[string]map[string][]*filer.Entry{
-		"":                               {"no object": nil, "object": object},
-		s3_constants.VersioningEnabled:   {"no object": nil, "object": object, "version": version, "version of old format": versionOfOldFormat},
+		"": {"no object": nil, "object": object},
+		s3_constants.VersioningEnabled: {"no object": nil, "object": object, "version": version, "version of old format": versionOfOldFormat,
+			"null version": nullVersion, "delete marker as null version": nullMarker},
 		s3_constants.VersioningSuspended: {"no object": nil, "object": object, "version": version},
 	} {
 		t.Run(fmt.Sprintf("versioning %q", versioning), func(t *testing.T) {
@@ -249,53 +280,46 @@ func checkCutOffCompletion(t *testing.T, c *cutOffCompletion, versioning string)
 // finished all the same as long as it is there.
 func TestCompletionThatWasCutOffKeepsWhatCameLater(t *testing.T) {
 	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
-	later := time.Now().Add(time.Minute)
-	folder := func(extended map[string][]byte) *filer.Entry {
-		return &filer.Entry{FullPath: "/buckets/bkt/a.bin" + s3_constants.VersionsFolder, Attr: filer.Attr{Mode: os.ModeDir | 0755, Mtime: later, Crtime: later}, Extended: extended}
+	newVersion := func(inverted bool) func(*filer.Entry) []*filer.Entry {
+		return func(*filer.Entry) []*filer.Entry { return storedVersionOf(generateVersionId(inverted)) }
 	}
 	for name, tc := range map[string]struct {
 		inverted bool
-		later    func() []*filer.Entry
+		later    func(cutOff *filer.Entry) []*filer.Entry
 	}{
-		"version":               {inverted: true, later: func() []*filer.Entry { return storedVersionOf(generateVersionId(true)) }},
-		"version of old format": {later: func() []*filer.Entry { return storedVersionOf(generateVersionId(false)) }},
-		"null version": {inverted: true, later: func() []*filer.Entry {
-			return []*filer.Entry{
-				folder(map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}),
-				{FullPath: "/buckets/bkt/a.bin", Attr: filer.Attr{Mode: 0644, Mtime: later, Crtime: later}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}},
-			}
+		"version":               {true, newVersion(true)},
+		"version of old format": {false, newVersion(false)},
+		"null version": {true, func(cutOff *filer.Entry) []*filer.Entry {
+			return storedNullVersionOf(cutOff.Mtime.Add(time.Second), cutOff.CommitTsNs-1)
 		}},
-		"delete marker as null version": {inverted: true, later: func() []*filer.Entry {
-			return []*filer.Entry{
-				folder(map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("null"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
-					s3_constants.ExtLatestVersionMtimeKey: []byte(strconv.FormatInt(later.Unix(), 10)), s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true")}),
-				{FullPath: "/buckets/bkt/a.bin" + s3_constants.VersionsFolder + "/v_null", Attr: filer.Attr{Mode: 0644, Mtime: later, Crtime: later},
-					Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")}},
-			}
+		"null version in the same second": {true, func(cutOff *filer.Entry) []*filer.Entry {
+			return storedNullVersionOf(cutOff.Mtime, cutOff.CommitTsNs+1)
+		}},
+		"delete marker as null version": {true, func(cutOff *filer.Entry) []*filer.Entry {
+			return storedNullMarkerOf(cutOff.Mtime.Add(time.Second), cutOff.CommitTsNs-1)
+		}},
+		"delete marker as null version in the same second": {true, func(cutOff *filer.Entry) []*filer.Entry {
+			return storedNullMarkerOf(cutOff.Mtime, cutOff.CommitTsNs+1)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c.run(t, storedVersionOf(generateVersionId(tc.inverted)), func(t *testing.T) {
 				_, cutOff := c.ofUpload()
+				if len(cutOff) == 0 {
+					return
+				}
 				hadUpload := c.find(c.upload) != nil
-				c.insert(tc.later()...)
-				latest := c.latest()
+				c.insert(tc.later(c.find(c.versions.Child(cutOff[0])))...)
+				latest, folder := c.latest(), c.find(c.versions)
 
 				output, code := c.complete()
 				if c.find(c.upload) != nil {
 					t.Error("the upload is still there")
 				}
-				_, ofUpload := c.ofUpload()
-				if len(cutOff) == 0 { // nothing was stored, so this is the later one
-					if code != s3err.ErrNone || !slices.Equal(ofUpload, []string{c.latest()}) {
-						t.Errorf("completion = %v, versions of the upload %v, latest %q", code, ofUpload, c.latest())
-					}
-					return
-				}
-				if !slices.Equal(ofUpload, cutOff) {
+				if _, ofUpload := c.ofUpload(); !slices.Equal(ofUpload, cutOff) {
 					t.Errorf("the versions of the upload are %v, want %v", ofUpload, cutOff)
 				}
-				if got := c.latest(); got != latest {
+				if got := c.latest(); got != latest || !maps.EqualFunc(c.find(c.versions).Extended, folder.Extended, slices.Equal) {
 					t.Errorf("the latest version is %q, want the later one %q", got, latest)
 				}
 				if !hadUpload {
@@ -310,24 +334,91 @@ func TestCompletionThatWasCutOffKeepsWhatCameLater(t *testing.T) {
 	}
 }
 
+// Something is written to the key while the completion that was cut off is finished.
+func TestCompletionThatWasCutOffKeepsWhatComesMeanwhile(t *testing.T) {
+	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
+	for lookup := 1; lookup <= 3; lookup++ { // of the directory of the versions, before the transaction
+		t.Run(fmt.Sprintf("at lookup %d", lookup), func(t *testing.T) {
+			c.run(t, storedVersionOf(generateVersionId(true)), func(t *testing.T) {
+				_, cutOff := c.ofUpload()
+				if len(cutOff) == 0 || c.find(c.upload) == nil {
+					return
+				}
+				version, lookups := c.find(c.versions.Child(cutOff[0])), 0
+				c.store.afterFind = func(path util.FullPath) {
+					if path != c.versions {
+						return
+					}
+					if lookups++; lookups == lookup {
+						c.insert(storedNullVersionOf(version.Mtime.Add(time.Second), version.CommitTsNs+1)...)
+					}
+				}
+				defer func() { c.store.afterFind = nil }()
+
+				output, code := c.complete()
+				if lookups < lookup {
+					t.Fatalf("the directory was looked up %d times", lookups)
+				}
+				if code != s3err.ErrNone || "v_"+aws.StringValue(output.VersionId) != cutOff[0] {
+					t.Errorf("completion = %v, %v; want version %q", code, output, cutOff[0])
+				}
+				if folder := c.find(c.versions); string(folder.Extended[s3_constants.ExtNullVersionIsLatestKey]) != "true" {
+					t.Errorf("the null version is not the latest any more: %v", folder.Extended)
+				}
+			})
+		})
+	}
+}
+
 // A request that names other parts is not the one that was cut off, and is not answered with
 // the object of that.
 func TestCompletionWithOtherPartsIsNotTheOneThatWasCutOff(t *testing.T) {
 	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
-	c.run(t, storedVersionOf(generateVersionId(true)), func(t *testing.T) {
-		_, cutOff := c.ofUpload()
-		latest := c.latest()
-		if len(cutOff) == 0 || latest == cutOff[0] {
-			return
-		}
-		output, code := c.completeWith(&CompleteMultipartUpload{Parts: []CompletedPart{{PartNumber: 2, ETag: `"0f343b0931126a20f133d67c2b018a3b"`}}})
-		if code != s3err.ErrNoSuchUpload {
-			t.Errorf("completion = %v, %v; want NoSuchUpload", code, output)
-		}
-		if _, ofUpload := c.ofUpload(); !slices.Equal(ofUpload, cutOff) || c.latest() != latest {
-			t.Errorf("the versions of the upload are %v, want %v; the latest is %q, want %q", ofUpload, cutOff, c.latest(), latest)
-		}
-	})
+	sameAsPart1 := &filer.Entry{FullPath: c.upload.Child("0002_same.part"), Attr: filer.Attr{Mode: 0644, FileSize: 11, Mtime: time.Unix(10, 0), Crtime: time.Unix(10, 0)},
+		Chunks: []*filer_pb.FileChunk{{FileId: "4,06637037d6", Size: 11, ModifiedTsNs: 10}}, Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("5eb63bbbe01eeed093cb22bb8f5acdc3")}}
+	for name, parts := range map[string][]CompletedPart{
+		"another part":                       {{PartNumber: 2, ETag: `"0f343b0931126a20f133d67c2b018a3b"`}},
+		"another part with the same content": {{PartNumber: 2, ETag: `"5eb63bbbe01eeed093cb22bb8f5acdc3"`}},
+		"one more part":                      {c.parts.Parts[0], {PartNumber: 2, ETag: `"0f343b0931126a20f133d67c2b018a3b"`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.run(t, append(storedVersionOf(generateVersionId(true)), sameAsPart1), func(t *testing.T) {
+				_, cutOff := c.ofUpload()
+				latest := c.latest()
+				if len(cutOff) == 0 || latest == cutOff[0] {
+					return
+				}
+				output, code := c.completeWith(&CompleteMultipartUpload{Parts: parts})
+				if want := s3err.ErrNoSuchUpload; code != want && !(len(parts) > 1 && code == s3err.ErrEntityTooSmall) {
+					t.Errorf("completion = %v, %v; want %v", code, output, want)
+				}
+				if _, ofUpload := c.ofUpload(); !slices.Equal(ofUpload, cutOff) || c.latest() != latest {
+					t.Errorf("the versions of the upload are %v, want %v; the latest is %q, want %q", ofUpload, cutOff, c.latest(), latest)
+				}
+			})
+		})
+	}
+}
+
+// A request can name more than one attempt of a part. The newest one is used, wherever it is
+// in the list.
+func TestCompletionOfSeveralAttemptsThatWasCutOffIsFinished(t *testing.T) {
+	const olderETag = "6f5902ac237024bdd0c176cb93063dc4"
+	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
+	older := &filer.Entry{FullPath: c.upload.Child("0001_other.part"), Attr: filer.Attr{Mode: 0644, FileSize: 11, Mtime: time.Unix(6, 0), Crtime: time.Unix(6, 0)},
+		Chunks: []*filer_pb.FileChunk{{FileId: "3,07637037d6", Size: 11, ModifiedTsNs: 6}}, Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(olderETag)}}
+	newest := c.parts.Parts[0]
+	for name, parts := range map[string][]CompletedPart{
+		"newest first": {newest, {PartNumber: 1, ETag: olderETag}},
+		"newest last":  {{PartNumber: 1, ETag: olderETag}, newest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.parts = &CompleteMultipartUpload{Parts: parts}
+			c.run(t, append(storedVersionOf(generateVersionId(true)), older), func(t *testing.T) {
+				checkCutOffCompletion(t, c, s3_constants.VersioningEnabled)
+			})
+		})
+	}
 }
 
 // An attempt that fails takes its version back, but not one that another attempt has finished.
@@ -400,6 +491,34 @@ func TestCompletionThatWasCutOffFreesUnusedParts(t *testing.T) {
 		waitForDeleted(t, c.volume, supersededPartFid, unrequestedPartFid)
 		if slices.Contains(c.volume.deleted(), requestedPartFid) {
 			t.Errorf("the data of the object is deleted: %v", c.volume.deleted())
+		}
+	})
+}
+
+// An attempt finds the version of an earlier one, and fails while it removes the upload. The
+// earlier one does not take the version back after that, with parts gone.
+func TestVersionStaysOnceAnotherAttemptFinishesIt(t *testing.T) {
+	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
+	c.run(t, storedVersionOf(generateVersionId(true)), func(t *testing.T) {
+		_, cutOff := c.ofUpload()
+		if len(cutOff) == 0 || c.find(c.upload.Child("0001.part")) == nil {
+			return
+		}
+		c.store.deletedBeforeFailure = c.upload.Child("0001.part")
+		c.store.setFaults(c.upload, "")
+		defer c.store.setFaults("", "")
+		if _, code := c.complete(); code != s3err.ErrInternalError {
+			t.Fatalf("completion = %v, want InternalError", code)
+		}
+		if err := c.s3a.rollbackRoutedVersion(c.s3a.objectWriteOwner("bkt", "a.bin"), "bkt", "a.bin", "u1", string(c.versions), cutOff[0]); err == nil {
+			t.Error("the version was taken back")
+		}
+		c.store.setFaults("", "")
+		if _, code := c.complete(); code != s3err.ErrNone {
+			t.Fatalf("completion = %v", s3err.GetAPIError(code).Code)
+		}
+		if _, ofUpload := c.ofUpload(); !slices.Equal(ofUpload, cutOff) || c.latest() != cutOff[0] {
+			t.Errorf("the versions of the upload are %v, the latest is %q, want %v", ofUpload, c.latest(), cutOff)
 		}
 	})
 }
