@@ -1001,6 +1001,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		return err
 	}
 
+	// A write over an entry is stored by the time its directory cannot be made: the
+	// change is announced, and the replaced chunks go, before it ends with this.
+	var parentsErr error
 	if oldEntry == nil {
 		if !skipCreateParentDir {
 			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
@@ -1039,6 +1042,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		// empty-folder cleaner before the entry lands, and nothing would look again.
 		if !skipCreateParentDir {
 			if err := f.ensureParentsOfStored(ctx, entry, isFromOtherCluster); err != nil {
+				// It is not announced - the aggregator replicates creates into peer
+				// stores, so a failed write would land on all of them rather than on the
+				// one filer whose next write into that folder repairs it.
 				return err
 			}
 		}
@@ -1116,8 +1122,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
 		if directoryMissing() {
-			if err := f.ensureParentsOfStored(ctx, entry, isFromOtherCluster); err != nil {
-				return err
+			parentsErr = f.ensureParentsOfStored(ctx, entry, isFromOtherCluster)
+			if parentsErr != nil && metadataEventsSuppressed(ctx) {
+				return parentsErr // the caller undoes the write, or announces it
 			}
 		}
 	}
@@ -1127,6 +1134,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 
 	if !replacedChunksKept(ctx) {
 		f.DeleteChunksIfNotNew(ctx, oldEntry, entry)
+	}
+	if parentsErr != nil {
+		return parentsErr
 	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
@@ -1144,9 +1154,6 @@ func (f *Filer) ensureParentsOfStored(ctx context.Context, entry *Entry, isFromO
 	// The entry stays: deleting by path would destroy a concurrent create
 	// that already succeeded through the update branch, and the update keeps
 	// the inode and crtime while mtime only survives the store to the second.
-	// It is not announced - the aggregator replicates creates into peer
-	// stores, so a failed write would land on all of them rather than on the
-	// one filer whose next write into that folder repairs it.
 	glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
 	if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
 		// ErrBucketDeleted tells the caller that nothing was stored.

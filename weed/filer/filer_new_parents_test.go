@@ -2,6 +2,8 @@ package filer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -57,4 +59,48 @@ func TestLongestPathWithNewParents(t *testing.T) {
 	require.NoError(t, f.CreateEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644}}, nil, false, false, nil, false, f.MaxFilenameLength))
 	_, err := stub.FindEntry(ctx, "/deep/a/a")
 	require.NoError(t, err)
+}
+
+type refusesDirectoriesStore struct {
+	*stubFilerStore
+}
+
+func (s refusesDirectoriesStore) InsertEntry(ctx context.Context, entry *Entry) error {
+	if entry.IsDirectory() {
+		return errors.New("the store is busy")
+	}
+	return s.stubFilerStore.InsertEntry(ctx, entry)
+}
+
+// The write over the entry is stored, and its directory cannot be made.
+func TestStoredWriteIsAnnouncedWithoutItsDirectory(t *testing.T) {
+	for _, suppressed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suppressed=%v", suppressed), func(t *testing.T) {
+			f, stub := newTestFilerWithStubStore(t)
+			f.Store = NewFilerStoreWrapper(refusesDirectoriesStore{stub})
+			file := func(fileId string) *Entry {
+				return &Entry{FullPath: "/dir/f", Attr: Attr{Mode: 0o644}, Chunks: []*filer_pb.FileChunk{{FileId: fileId, Size: 1, ModifiedTsNs: 1}}}
+			}
+			require.NoError(t, stub.InsertEntry(context.Background(), file("3,01637037d6")))
+
+			ctx, sink := WithMetadataEventSink(context.Background())
+			if suppressed {
+				ctx = WithReplacedChunksKept(WithSuppressedMetadataEvents(ctx))
+			}
+			require.ErrorContains(t, f.CreateEntry(ctx, file("4,01637037d6"), nil, false, false, nil, false, f.MaxFilenameLength), "busy")
+
+			require.Empty(t, f.metaLogInflight.stamped, "a stamp is left in flight")
+			if suppressed {
+				require.Nil(t, sink.Last())
+				require.Empty(t, f.pendingDeletions)
+				return
+			}
+			require.NotNil(t, sink.Last(), "the change is not announced")
+			event := sink.Last().GetEventNotification()
+			require.Equal(t, "3,01637037d6", event.GetOldEntry().GetChunks()[0].GetFileIdString())
+			require.Equal(t, "4,01637037d6", event.GetNewEntry().GetChunks()[0].GetFileIdString())
+			require.Contains(t, f.pendingDeletions, "3,01637037d6")
+			require.Len(t, f.pendingDeletions, 1)
+		})
+	}
 }
