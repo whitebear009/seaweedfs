@@ -192,7 +192,7 @@ func TestChunksAreDeletedOnceTheCopiesKnow(t *testing.T) {
 		for i, fileId := range fileIds {
 			entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{FileId: fileId, Offset: int64(i), Size: 1, ModifiedTsNs: time.Now().UnixNano()})
 		}
-		_, err := fs.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", Entry: entry})
+		_, err := fs.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/b", SkipCheckParentDirectory: true, Entry: entry})
 		require.NoError(t, err)
 	}
 	all := map[string]bool{}

@@ -20,6 +20,7 @@ func newAppendConditionServer(t *testing.T, missing bool) (*FilerServer, *append
 	t.Helper()
 	fs, store := newAppendLockServer(t)
 	store.once.Do(func() {}) // no lookup is parked
+	store.entries["/data"] = newDirectoryEntry("/data", 4)
 	if !missing {
 		store.entries[appendLockTestPath] = fileEntryWithChunk(appendLockTestPath, 5, "2,0b02")
 	}

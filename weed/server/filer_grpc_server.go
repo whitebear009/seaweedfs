@@ -455,6 +455,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 				return &filer_pb.CreateEntryResponse{}, err
 			}
 			findCtx = begun
+			fs.prefetchForCreate(begun, req, fullpath)
 		}
 		current, nothing, findErr := fs.filer.FindEntryForCreate(findCtx, fullpath)
 		if begun != nil && (errors.Is(findErr, filer.ErrTransactionConflict) || !replacedAtOnce(current)) {
@@ -588,9 +589,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	var directoryMissing func() bool
 	if existing == nil && req.SkipCheckParentDirectory {
 		if fs.ringPeerSharesStore() {
-			directoryMissing = func() bool { return fs.lookUpDirectoryOf(ctx, fullpath)() }
+			directoryMissing = func() bool { return fs.filer.LookUpDirectoryOf(ctx, fullpath)() }
 		} else {
-			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+			directoryMissing = fs.filer.LookUpDirectoryOf(ctx, fullpath)
 		}
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
@@ -622,7 +623,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			}
 		}
 		if len(takenAway) > 0 && req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
-			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+			directoryMissing = fs.filer.LookUpDirectoryOf(ctx, fullpath)
 		}
 		// The scope is checked on what the store has: a lookup on a remote mount
 		// would make the directories before the grant is known to cover them.
@@ -671,21 +672,12 @@ func (fs *FilerServer) transactionSeesToIt(ctx context.Context, req *filer_pb.Cr
 	return req.OExcl && !conditionIsSet(req.Condition) || !req.OExcl && onlyIfNotExists(req.Condition)
 }
 
-// lookUpDirectoryOf starts to look for the directory of path. The returned func
-// waits for the answer and tells whether the directory is missing.
-func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath) (missing func() bool) {
-	dir, _ := path.DirAndName()
-	answer := make(chan error, 1)
-	go func() {
-		_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, util.FullPath(dir))
-		answer <- err
-	}()
-	return func() bool {
-		err := <-answer
-		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-			glog.WarningfCtx(ctx, "look up the directory of %s: %v", path, err)
-		}
-		return errors.Is(err, filer_pb.ErrNotFound)
+// prefetchForCreate reads the entry and its directory at once for the store transaction of a
+// create, which looks both up.
+func (fs *FilerServer) prefetchForCreate(ctx context.Context, req *filer_pb.CreateEntryRequest, path util.FullPath) {
+	if !req.SkipCheckParentDirectory {
+		dir, _ := path.DirAndName()
+		fs.filer.PrefetchEntries(ctx, path, util.FullPath(dir))
 	}
 }
 
@@ -739,6 +731,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx, begun context.Context, req 
 		newEntry.Extended = maps.Clone(requested.Extended)
 		current := existing
 		if runs > 1 || begun == nil {
+			fs.prefetchForCreate(ctx, req, newEntry.FullPath)
 			var findErr error
 			if current, findErr = fs.filer.FindEntryWithoutRemoteFetch(ctx, newEntry.FullPath); errors.Is(findErr, filer_pb.ErrNotFound) {
 				current = nil

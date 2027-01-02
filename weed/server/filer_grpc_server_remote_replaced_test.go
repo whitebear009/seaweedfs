@@ -144,6 +144,7 @@ func newReplacedObjectServer(t *testing.T, object *replaceableObject, volume *re
 	entry.Extended = map[string][]byte{"xattr-user.k": []byte("v"), s3_constants.ExtETagKey: []byte("old")}
 	entry.Md5 = []byte("old")
 	store.entries[string(entry.FullPath)] = entry
+	store.entries["/buckets/b"] = newDirectoryEntry("/buckets/b", 7)
 	return fs, store, entry
 }
 

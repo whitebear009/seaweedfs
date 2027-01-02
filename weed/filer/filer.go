@@ -1064,6 +1064,13 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			glog.V(3).InfofCtx(ctx, "EEXIST: entry %s already exists", entry.FullPath)
 			return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrEntryAlreadyExists)
 		}
+		// A new entry is stored before its missing directories. If the filer is killed in
+		// between, or fails to make them, no listing shows the entry. Its writer has no
+		// answer then, or an error, and sends it again.
+		directoryMissing := func() bool { return false }
+		if !skipCreateParentDir {
+			directoryMissing = f.LookUpDirectoryOf(ctx, entry.FullPath)
+		}
 		updateCtx, sent := ctx, *entry
 		if isPlainFile(oldEntry) && isPlainFile(entry) {
 			updateCtx = WithUpdateOnly(ctx)
@@ -1117,6 +1124,12 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			}
 			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
+		if directoryMissing() {
+			if err := f.EnsureParentDirectories(ctx, entry, isFromOtherCluster); err != nil {
+				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+				return err
+			}
+		}
 	}
 
 	f.NotifyUpdateEvent(ctx, oldEntry, entry, true, isFromOtherCluster, signatures)
@@ -1129,6 +1142,30 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
 	return nil
+}
+
+// LookUpDirectoryOf starts to look for the directory of p. The returned func waits for the
+// answer and tells whether the directory is missing. In a store transaction, which has one
+// connection, the lookup runs when the answer is asked for.
+func (f *Filer) LookUpDirectoryOf(ctx context.Context, p util.FullPath) (missing func() bool) {
+	find := func() error {
+		dir, _ := p.DirAndName()
+		_, err := f.FindEntryWithoutRemoteFetch(ctx, util.FullPath(dir))
+		return err
+	}
+	if ctx.Value(storeTransactionKey{}) == nil {
+		answer := make(chan error, 1)
+		look := find
+		go func() { answer <- look() }()
+		find = func() error { return <-answer }
+	}
+	return func() bool {
+		err := find()
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			glog.WarningfCtx(ctx, "look up the directory of %s: %v", p, err)
+		}
+		return errors.Is(err, filer_pb.ErrNotFound)
+	}
 }
 
 func isPlainFile(entry *Entry) bool {

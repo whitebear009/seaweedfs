@@ -112,6 +112,7 @@ func configureAppendRemoteMount(t *testing.T, fs *FilerServer, store *appendHold
 		path := filer.DirectoryEtcRemote + "/" + name
 		store.entries[path] = &filer.Entry{FullPath: util.FullPath(path), Content: content}
 	}
+	store.entries["/buckets/b"] = newDirectoryEntry("/buckets/b", 7)
 	require.NoError(t, fs.filer.RemoteStorage.LoadRemoteStorageConfigurationsAndMapping(fs.filer))
 }
 

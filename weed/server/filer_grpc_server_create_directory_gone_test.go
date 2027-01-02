@@ -76,6 +76,99 @@ func TestCreateMakesADirectoryAnotherFilerDeleted(t *testing.T) {
 	}
 }
 
+// A new entry is stored before its missing directories. A filer that is killed in between
+// leaves it without them, and no listing shows it. The client has no answer, and sends the
+// entry again: the write over it makes the directories.
+func TestWriteOverAnEntryMakesItsMissingDirectories(t *testing.T) {
+	chunks := []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 11, ModifiedTsNs: 5}}
+	create := func(change func(*filer_pb.CreateEntryRequest)) func(*FilerServer) (string, error) {
+		return func(fs *FilerServer) (string, error) {
+			req := raceTestCreateRequest("/D/run/rank1/f", false)
+			change(req)
+			resp, err := fs.CreateEntry(context.Background(), req)
+			return resp.GetError(), err
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		left  *filer.Entry
+		write func(*FilerServer) (string, error)
+	}{
+		{"file", newFileEntry("/D/run/rank1/f", 200), create(func(*filer_pb.CreateEntryRequest) {})},
+		{"file with data", &filer.Entry{FullPath: "/D/run/rank1/f", Attr: filer.Attr{Mode: 0o644, Inode: 200}, Chunks: chunks},
+			create(func(req *filer_pb.CreateEntryRequest) { req.Entry.Chunks = chunks })},
+		{"file if it exists", newFileEntry("/D/run/rank1/f", 200), create(func(req *filer_pb.CreateEntryRequest) {
+			req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}
+		})},
+		{"directory", newDirectoryEntry("/D/run/rank1/f", 200), create(func(req *filer_pb.CreateEntryRequest) {
+			req.Entry.IsDirectory, req.Entry.Attributes.FileMode = true, uint32(os.ModeDir|0755)
+		})},
+		{"file in a transaction", newFileEntry("/D/run/rank1/f", 200), func(fs *FilerServer) (string, error) {
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{LockKey: "/D/run/rank1/f", Mutations: []*filer_pb.ObjectMutation{
+				{Type: filer_pb.ObjectMutation_PUT, Directory: "/D/run/rank1", Entry: raceTestCreateRequest("/D/run/rank1/f", false).Entry}}})
+			return resp.GetError(), err
+		}},
+	} {
+		refusing := newVersionedTxnStore()
+		for name, st := range map[string]struct {
+			store filer.FilerStore
+			rows  *renameTestStore
+		}{
+			"no transactions":             {},
+			"refuses conflicting commits": {refusing, refusing.renameTestStore},
+		} {
+			for _, missing := range []string{"/D/run/rank1", "/D/run", "/D"} {
+				t.Run(tt.name+", "+name+", without "+missing, func(t *testing.T) {
+					if st.rows == nil {
+						st.rows = newRenameTestStore()
+						st.store = st.rows
+					}
+					clear(st.rows.entries)
+					for _, dir := range []string{"/D", "/D/run", "/D/run/rank1"} {
+						if dir == missing {
+							break
+						}
+						st.rows.entries[dir] = newDirectoryEntry(dir, 101)
+					}
+					st.rows.entries["/D/run/rank1/f"] = tt.left.ShallowClone()
+					fs := &FilerServer{filer: newRenameTestFiler(t, st.store), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+					if refused, err := tt.write(fs); err != nil || refused != "" {
+						t.Fatalf("write: %v %s", err, refused)
+					}
+					if !raceTestHas(st.rows, "/D/run/rank1/f") {
+						t.Error("the entry is not stored")
+					}
+					requireNoOrphans(t, st.rows)
+				})
+			}
+		}
+	}
+}
+
+// The store takes the entry, and fails to make its directory. The client gets an error, and
+// sends the entry again.
+func TestFailedCreateIsFinishedByTheNext(t *testing.T) {
+	store := newTxnRenameStore()
+	fs := &FilerServer{filer: newRenameTestFiler(t, store), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+	store.refuseInsert = func(p util.FullPath) error {
+		if p == "/D/run" {
+			return errors.New("the store is busy")
+		}
+		return nil
+	}
+	if err := createOf(fs, "/D/run/f", false)(); err == nil {
+		t.Fatal("the create did not fail")
+	}
+	if !raceTestHas(store.renameTestStore, "/D/run/f") || raceTestHas(store.renameTestStore, "/D/run") {
+		t.Fatal("want the entry without its directory")
+	}
+	store.refuseInsert = nil
+	if err := createOf(fs, "/D/run/f", false)(); err != nil {
+		t.Fatal(err)
+	}
+	requireNoOrphans(t, store.renameTestStore)
+}
+
 // createOwner takes the creates that another filer passes on.
 type createOwner struct {
 	filer_pb.UnimplementedSeaweedFilerServer
