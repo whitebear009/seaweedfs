@@ -149,12 +149,12 @@ func (c *commandVolumeFsck) Help() string {
 	the filer group that the shell was started with are checked.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
-	that (the SQL stores, etcd and TiKV do). Other stores are walked directory by
-	directory, and then the metadata log tells what changed in the meantime. So a
-	file renamed while the filer is being read is still counted either way, and
-	its chunks are not mistaken for orphans. If the log cannot tell, as with
-	filers of an older version, -reallyDeleteFromVolume fails, and a run without
-	it prints a warning.
+	that (the SQL stores, etcd, TiKV, leveldb and leveldb2 do). Other stores are
+	walked directory by directory, and then the metadata log tells what changed in
+	the meantime. So a file renamed while the filer is being read is still counted
+	either way, and its chunks are not mistaken for orphans. If the log cannot tell,
+	as with filers of an older version, -reallyDeleteFromVolume fails, and a run
+	without it prints a warning.
 
 	With -findMissingChunksInFiler, -volumeId may name a volume the master no
 	longer lists, to find the filer entries that still reference it. A volume is
@@ -518,7 +518,7 @@ func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, wri
 			return nil
 		}
 	}
-	return doTraverseAndSaving(env, c.writer, path, false, false, movedNotCounted,
+	return doTraverseAndSaving(env, c.writer, path, false, false, filer_pb.TraverseModeSnapshot, movedNotCounted,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))

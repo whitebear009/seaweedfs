@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
@@ -619,4 +620,178 @@ func waitForEventNamed(t *testing.T, r *runningSubscribe, name string) {
 			t.Fatalf("the change of %s was not sent", name)
 		}
 	}
+}
+
+// TestSubscribeLoop_AggregatedDiskHoldGoesOnInTheRing: a read from an old cursor
+// starts on disk and is held there by the peer that flushed last. The ring has
+// the rest, so nothing waits for that flush, which can be a minute away.
+func TestSubscribeLoop_AggregatedDiskHoldGoesOnInTheRing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The peer that flushed last has flushed through flushedAfterFirst
+		// after the first entry on disk.
+		flushedAfterFirst time.Duration
+	}{
+		{"from the last entry that was read", 0},
+		{"from the flush watermark", 15 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			prevRetry := unflushedGapRetryInterval
+			unflushedGapRetryInterval = 30 * time.Second // far longer than the test
+			t.Cleanup(func() { unflushedGapRetryInterval = prevRetry })
+
+			first := time.Now().Add(-40 * time.Second).UnixNano()
+			inRing := first + int64(tc.flushedAfterFirst) // where the ring starts
+			held := time.Now().Add(-20 * time.Second).UnixNano()
+			h.append(first)
+			h.append(held)
+			h.f.LocalMetaLogBuffer.ForceFlush()
+			waitForFlushedFiles(t, h, held)
+
+			ma := h.startAggregator()
+			h.appendAggregated(inRing)
+			h.appendAggregated(held)
+			live := time.Now().UnixNano()
+			h.appendAggregated(live)
+			reportPeersAt(ma, live, inRing)
+
+			holdsBefore := heldReads("disk")
+			r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = live })
+			waitForEventsAtLeastOnce(t, r, []int64{first, held, live}, 3*time.Second)
+			if holds := heldReads("disk") - holdsBefore; holds != 0 {
+				t.Fatalf("waited %d times for a flush", holds)
+			}
+			select {
+			case <-r.finished:
+			case <-time.After(3 * time.Second):
+				t.Fatal("a read with an end did not end")
+			}
+		})
+	}
+}
+
+// TestSubscribeLoop_BoundedReadWaitsForEventsOnTheirWayToTheRing: a read with an
+// end stops at the end of the ring, so it must not go on there before the ring
+// has what is on disk already.
+func TestSubscribeLoop_BoundedReadWaitsForEventsOnTheirWayToTheRing(t *testing.T) {
+	h := newSubscribeHarness(t)
+	first := time.Now().Add(-40 * time.Second).UnixNano()
+	held := time.Now().Add(-20 * time.Second).UnixNano()
+	h.append(first)
+	h.append(held)
+	h.f.LocalMetaLogBuffer.ForceFlush()
+	waitForFlushedFiles(t, h, held)
+
+	ma := h.startAggregator()
+	h.appendAggregated(first)
+	reportPeers(ma, first)
+
+	holdsBefore := heldReads()
+	r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = held })
+	for heldReads() == holdsBefore {
+		select {
+		case <-r.finished:
+			t.Fatalf("ended after %d events, without the one on its way", len(eventTimestamps(r.stream.snapshot())))
+		case <-time.After(time.Millisecond):
+		}
+	}
+	h.appendAggregated(held)
+	reportPeersAt(ma, held, first)
+	waitForEventsAtLeastOnce(t, r, []int64{first, held}, 3*time.Second)
+	select {
+	case <-r.finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a read with an end did not end")
+	}
+}
+
+// TestSubscribeLoop_BoundedReadWaitsForTheHeldEntry: a read with an end must not
+// end before the entry that it was held on is in the ring, however late it comes
+// there, and also if it is stamped after the disk pass started.
+func TestSubscribeLoop_BoundedReadWaitsForTheHeldEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		held      time.Duration // from now
+		delivered time.Duration // from now, by the peers at first
+	}{
+		{"comes after many retries", -20 * time.Second, -40 * time.Second},
+		{"stamped ahead", time.Minute, 59 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			now := time.Now()
+			first := now.Add(-40 * time.Second).UnixNano()
+			held := now.Add(tc.held).UnixNano()
+			h.append(first)
+			h.append(held)
+			h.f.LocalMetaLogBuffer.ForceFlush()
+			waitForFlushedFiles(t, h, held)
+
+			ma := h.startAggregator()
+			h.appendAggregated(first)
+			reportPeersAt(ma, now.Add(tc.delivered).UnixNano(), first)
+
+			r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = held })
+			select {
+			case <-r.finished:
+				t.Fatalf("ended without the held entry, after %v", eventTimestamps(r.stream.snapshot()))
+			case <-time.After(10 * unflushedGapRetryInterval):
+			}
+			h.appendAggregated(held)
+			reportPeersAt(ma, held, first)
+			waitForEventsAtLeastOnce(t, r, []int64{first, held}, 3*time.Second)
+			select {
+			case <-r.finished:
+			case <-time.After(3 * time.Second):
+				t.Fatal("a read with an end did not end")
+			}
+		})
+	}
+}
+
+// TestSubscribeLoop_AggregatedDiskHoldRereadsForAPeerThatJoined: the files of a
+// peer that joined after the disk pass listed them are not in that pass, so the
+// read must not go on in the ring past them.
+func TestSubscribeLoop_AggregatedDiskHoldRereadsForAPeerThatJoined(t *testing.T) {
+	h := newSubscribeHarness(t)
+	prevRetry := unflushedGapRetryInterval
+	unflushedGapRetryInterval = 30 * time.Second // only the reports below go on
+	t.Cleanup(func() { unflushedGapRetryInterval = prevRetry })
+
+	first := time.Now().Add(-40 * time.Second).UnixNano()
+	ofNewPeer := first + int64(5*time.Second)
+	flushed := first + int64(10*time.Second)
+	held := first + int64(20*time.Second)
+	h.append(first)
+	h.append(held)
+	h.f.LocalMetaLogBuffer.ForceFlush()
+	waitForFlushedFiles(t, h, held)
+
+	ma := h.startAggregator()
+	h.appendAggregated(flushed)
+	h.appendAggregated(held)
+	reportPeers(ma, flushed)
+
+	holdsBefore := heldReads()
+	r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = held })
+	for deadline := time.Now().Add(5 * time.Second); heldReads() == holdsBefore; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the read was not held")
+		}
+	}
+
+	newPeer := pb.ServerAddress("new-peer:8888")
+	ma.StartPeerForTesting(newPeer, time.Unix(0, held))
+	ma.NotePeerStoreForTesting(newPeer, true)
+	data, err := proto.Marshal(testEvent(ofNewPeer, "new-peer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := make([]byte, 4)
+	util.Uint32toBytes(size, uint32(len(data)))
+	h.appendLogFile(testPeerFilerIdSuffix, time.Unix(0, ofNewPeer), append(size, data...))
+	reportPeers(ma, held)
+	ma.ReportPeerWatermarksForTesting(newPeer, held, held)
+	waitForEventsAtLeastOnce(t, r, []int64{first, ofNewPeer, held}, 3*time.Second)
 }

@@ -19,7 +19,7 @@ use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
 use crate::security::remote_host;
 use crate::storage::erasure_coding::ec_bitrot;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
-use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
+use crate::storage::erasure_coding::ecj_merge::{EcjIdDecoder, encode_ecj_ids, read_ecj_ids};
 use crate::storage::needle::needle::{self, Needle};
 use crate::storage::types::*;
 use crate::storage::volume::{
@@ -2910,15 +2910,29 @@ impl VolumeServer for VolumeGrpcService {
                 }
             }
 
-            // EC volume: search disk locations for the file
-            let store = self.state.store.read().unwrap();
-            require_one_local_encode_run(&store, &req.collection, vid)?;
-            let mut found_path = None;
             let ec_base = if req.collection.is_empty() {
                 format!("{}{}", vid.0, req.ext)
             } else {
                 format!("{}_{}{}", req.collection, vid.0, req.ext)
             };
+            if req.ext == ".ecj" {
+                let paths = {
+                    let store = self.state.store.read().unwrap();
+                    require_one_local_encode_run(&store, &req.collection, vid)?;
+                    store
+                        .locations
+                        .iter()
+                        .flat_map(|loc| [&loc.directory, &loc.idx_directory])
+                        .map(|dir| format!("{}/{}", dir, ec_base))
+                        .collect()
+                };
+                return copy_ec_journals(paths, req).await;
+            }
+
+            // EC volume: search disk locations for the file
+            let store = self.state.store.read().unwrap();
+            require_one_local_encode_run(&store, &req.collection, vid)?;
+            let mut found_path = None;
             for loc in &store.locations {
                 let path = format!("{}/{}", loc.directory, ec_base);
                 if std::path::Path::new(&path).exists() {
@@ -7670,6 +7684,14 @@ impl VolumeGrpcService {
         }
 
         if let Some(_staged) = staged_ecx {
+            keep_ecx_deletes(&self.state, vid, format!("{}.copying", ecx_path))
+                .await
+                .map_err(|e| {
+                    Status::internal(format!(
+                        "VolumeEcShardsCopy volume {}: keep the deletes of this server: {}",
+                        vid, e
+                    ))
+                })?;
             track_ec_copy_created(&mut created, &ecx_path);
             commit_staged_ecx(&format!("{}.copying", ecx_path), &ecx_path)
                 .await
@@ -8396,6 +8418,72 @@ fn track_ec_copy_created(created: &mut Vec<crate::server::store_ec::RemoveIncomp
     }
 }
 
+/// Marks the needles in a staged index that the mounted indexes of this server
+/// have as deleted. A rebuild moves the deletes of a journal into the index
+/// beside it, so the source may not have them.
+async fn keep_ecx_deletes(
+    state: &VolumeServerState,
+    vid: VolumeId,
+    staged: String,
+) -> std::io::Result<()> {
+    let mut indexes = std::collections::BTreeMap::new();
+    for ecv in state.store.read().unwrap().find_all_ec_volumes(vid) {
+        *indexes.entry(ecv.ecx_file_name()).or_insert(true) &= ecv.get_io_error_state().2;
+    }
+    tokio::task::spawn_blocking(move || {
+        use crate::storage::idx::walk_index_file;
+        use std::io::{Seek, SeekFrom, Write};
+        let mut deleted = std::collections::HashSet::new();
+        for (path, quarantined) in indexes {
+            let read = std::fs::File::open(&path).and_then(|mut file| {
+                walk_index_file(&mut file, 0, |key, offset, size| {
+                    if size.is_deleted() {
+                        deleted.insert((key, offset));
+                    }
+                    Ok(())
+                })
+            });
+            match read {
+                // A failed disk must not keep the others from taking shards.
+                Err(e) if quarantined => tracing::warn!(
+                    volume_id = vid.0,
+                    "skip the deletes of quarantined {path}: {e}"
+                ),
+                read => read?,
+            }
+        }
+        if deleted.is_empty() {
+            return Ok(());
+        }
+
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(staged)?;
+        let mut entry = 0u64;
+        let mut positions = Vec::new();
+        walk_index_file(&mut file, 0, |key, offset, size| {
+            // At another offset it is not the needle that was deleted.
+            if !size.is_deleted() && deleted.contains(&(key, offset)) {
+                positions.push(entry * NEEDLE_MAP_ENTRY_SIZE as u64);
+            }
+            entry += 1;
+            Ok(())
+        })?;
+        let mut tombstone = [0u8; SIZE_SIZE];
+        TOMBSTONE_FILE_SIZE.to_bytes(&mut tombstone);
+        for position in positions {
+            file.seek(SeekFrom::Start(
+                position + (NEEDLE_ID_SIZE + OFFSET_SIZE) as u64,
+            ))?;
+            file.write_all(&tombstone)?;
+        }
+        file.sync_all()
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Installs a staged index at `ecx_path`. An index already there is
 /// overwritten in place: mounted EC volumes read it through open handles,
 /// which a rename would leave on the replaced inode.
@@ -8692,6 +8780,65 @@ fn require_one_local_encode_run(
         }
     }
     Ok(())
+}
+
+/// Sends the ids in the delete journals of all disks, each once. A journal has
+/// only the deletes that its own disk took or received with a shard.
+async fn copy_ec_journals(
+    paths: std::collections::BTreeSet<String>,
+    req: volume_server_pb::CopyFileRequest,
+) -> Result<Response<BoxStream<volume_server_pb::CopyFileResponse>>, Status> {
+    let (deleted, mod_ts_ns, found) = tokio::task::spawn_blocking(move || {
+        let mut deleted = std::collections::BTreeSet::new();
+        let mut mod_ts_ns = 0i64;
+        let mut found = false;
+        for path in paths {
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    tracing::warn!("copy the delete journals without {}: {}", path, e);
+                    continue;
+                }
+            };
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as i64);
+            found = true;
+            mod_ts_ns = mod_ts_ns.max(modified);
+            deleted.extend(read_ecj_ids(&path)?.0);
+        }
+        Ok::<_, std::io::Error>((deleted.into_iter().collect::<Vec<_>>(), mod_ts_ns, found))
+    })
+    .await
+    .map_err(|e| Status::internal(e.to_string()))?
+    .map_err(|e| Status::internal(format!("read .ecj of ec volume {}: {}", req.volume_id, e)))?;
+    if !found && !req.ignore_source_file_not_found {
+        return Err(Status::not_found(format!(
+            "CopyFile not found ec volume id {}",
+            req.volume_id
+        )));
+    }
+
+    let mut content = encode_ecj_ids(&deleted);
+    content.truncate(usize::try_from(req.stop_offset).unwrap_or(usize::MAX));
+    let mut responses: Vec<_> = content
+        .chunks(2 * 1024 * 1024)
+        .map(|chunk| volume_server_pb::CopyFileResponse {
+            file_content: chunk.to_vec(),
+            modified_ts_ns: 0,
+        })
+        .collect();
+    if responses.is_empty() && found {
+        responses.push(Default::default());
+    }
+    if let Some(first) = responses.first_mut() {
+        first.modified_ts_ns = mod_ts_ns;
+    }
+    Ok(Response::new(Box::pin(tokio_stream::iter(
+        responses.into_iter().map(Ok),
+    ))))
 }
 
 /// Decode a CopyFile stream of an `.ecj` into its distinct ids without staging
@@ -13225,6 +13372,66 @@ mod tests {
                 vif(1000)
             );
         }
+    }
+
+    // An ec.rebuild leaves deletes in the .ecx of the rebuilder only. The .ecx
+    // that comes with a shard must not undo them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_shards_copy_keeps_the_deletes_in_the_index() {
+        let (mut dest, _dest_tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+        Arc::get_mut(&mut dest.state)
+            .unwrap()
+            .allow_untrusted_remote_endpoints = true;
+        let original = std::fs::read(format!("{}/1.ecx", dirs[0])).unwrap();
+        let index = |deleted: &[usize]| {
+            let mut content = original.clone();
+            for id in deleted {
+                let size = id * NEEDLE_MAP_ENTRY_SIZE - SIZE_SIZE;
+                TOMBSTONE_FILE_SIZE.to_bytes(&mut content[size..size + SIZE_SIZE]);
+            }
+            content
+        };
+        let (source_service, source_tmp) = make_local_service_with_volume("", None);
+        let src = source_tmp.path().to_str().unwrap().to_string();
+        std::fs::write(format!("{}/1.ecx", src), index(&[1])).unwrap();
+        for (dir, shard) in [(&dirs[0], "1.ec00"), (&dirs[1], "1.ec07")] {
+            std::fs::copy(format!("{dir}/{shard}"), format!("{src}/{shard}")).unwrap();
+        }
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        std::fs::write(format!("{}/1.ecx", dirs[0]), index(&[2])).unwrap();
+        let mut rewritten = index(&[2, 3, 4]);
+        for id in [2, 4] {
+            rewritten[(id - 1) * NEEDLE_MAP_ENTRY_SIZE + NEEDLE_ID_SIZE] ^= 1;
+        }
+        std::fs::write(format!("{}/1.ecx", dirs[1]), rewritten).unwrap();
+        let copy = |shard| {
+            dest.volume_ec_shards_copy(Request::new(volume_server_pb::VolumeEcShardsCopyRequest {
+                volume_id: 1,
+                shard_ids: vec![shard],
+                copy_ecx_file: true,
+                copy_ecj_file: true,
+                source_data_node: format!("127.0.0.1:1.{}", port),
+                ..Default::default()
+            }))
+        };
+        let on_failed_disk = |check: fn(&crate::storage::erasure_coding::ec_volume::EcVolume)| {
+            let store = dest.state.store.read().unwrap();
+            check(store.locations[1].find_ec_volume(VolumeId(1)).unwrap());
+        };
+        on_failed_disk(|ecv| ecv.mark_io_quarantined());
+        for (dir, shard) in [(&dirs[0], 0), (&dirs[1], 7)] {
+            copy(shard).await.unwrap();
+            assert_eq!(
+                std::fs::read(format!("{dir}/1.ecx")).unwrap(),
+                index(&[1, 2, 3])
+            );
+        }
+
+        std::fs::remove_file(format!("{}/1.ecx", dirs[1])).unwrap();
+        copy(0).await.unwrap();
+        on_failed_disk(|ecv| ecv.reset_io_error_state());
+        copy(0).await.unwrap_err();
     }
 
     // A caller that goes away mid-copy must not release the volume's lifecycle
@@ -22277,6 +22484,58 @@ mod tests {
         }
 
         (split_disk_grpc_service(store), tmp)
+    }
+
+    #[tokio::test]
+    async fn test_copy_file_returns_the_delete_journals_of_all_disks() {
+        let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+        let journal =
+            |ids: &[u64]| encode_ecj_ids(&ids.iter().map(|id| NeedleId(*id)).collect::<Vec<_>>());
+        let copy = async |stop_offset: u64| {
+            let mut stream = service
+                .copy_file(Request::new(volume_server_pb::CopyFileRequest {
+                    volume_id: 1,
+                    ext: ".ecj".to_string(),
+                    compaction_revision: u32::MAX,
+                    stop_offset,
+                    is_ec_volume: true,
+                    ignore_source_file_not_found: true,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let (mut content, mut modified) = (Vec::new(), false);
+            while let Some(response) = stream.next().await {
+                let response = response.unwrap();
+                modified |= response.modified_ts_ns != 0;
+                content.extend(response.file_content);
+            }
+            (content, modified)
+        };
+        assert_eq!(copy(i64::MAX as u64).await, (Vec::new(), true));
+
+        let mut torn = journal(&[5, 1]);
+        torn.extend([9, 9, 9]);
+        std::fs::write(format!("{}/1.ecj", dirs[0]), torn).unwrap();
+        std::fs::write(format!("{}/1.ecj", dirs[1]), journal(&[3, 1])).unwrap();
+        assert_eq!(copy(i64::MAX as u64).await, (journal(&[1, 3, 5]), true));
+        assert_eq!(copy(16).await, (journal(&[1, 3]), true));
+
+        for dir in &dirs {
+            std::fs::File::options()
+                .write(true)
+                .open(format!("{dir}/1.ecj"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        assert_eq!(copy(i64::MAX as u64).await, (journal(&[1, 3, 5]), false));
+
+        for dir in &dirs {
+            std::fs::remove_file(format!("{dir}/1.ecj")).unwrap();
+        }
+        assert_eq!(copy(i64::MAX as u64).await, (Vec::new(), false));
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -273,7 +274,7 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 }
 
 // repeatJournaledDeletes unmounts the shards and repeats the deletes of their
-// journals in the decoded volume. It returns the servers it unmounted them on.
+// journals and indexes in the decoded volume. It returns the servers it unmounted them on.
 func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddress, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, collection string, vid needle.VolumeId) (unmounted []pb.ServerAddress, err error) {
 	// Shard 0 first: that a data shard is missing tells a repeated ec.decode that
 	// this has begun.
@@ -294,9 +295,20 @@ func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddr
 			return unmounted, fmt.Errorf("read the deletes journaled on %s: %w", location, err)
 		}
 		maps.Copy(deleted, ids)
+		marked, err := readEcIndexDeletes(grpcDialOption, location, collection, vid)
+		if err != nil {
+			return unmounted, fmt.Errorf("read the deletes in the index on %s: %w", location, err)
+		}
+		for _, id := range marked {
+			deleted[id] = struct{}{}
+		}
 	}
-	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted)
+	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
 }
+
+// ecCopyIdleTimeout ends a read of an ec file that no longer makes progress, so
+// that a server with a hung disk does not keep volumes readonly.
+var ecCopyIdleTimeout = 2 * time.Minute
 
 // readEcDeletionJournal returns the needles in the .ecj of an ec shard holder.
 func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
@@ -305,11 +317,66 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 	return decoder.Ids(), err
 }
 
+// readEcIndexDeletes returns the needles marked deleted in the .ecx of an ec shard
+// holder. A rebuild there moves them from the .ecj, so read that one first.
+func readEcIndexDeletes(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) ([]types.NeedleId, error) {
+	// The server may have been built with the other offset size.
+	indexes := []*ecxDeletes{{rowSize: types.NeedleIdSize + 4 + types.SizeSize}, {rowSize: types.NeedleIdSize + 5 + types.SizeSize}}
+	if err := copyEcFile(grpcDialOption, holder, collection, vid, ".ecx", math.MaxInt64, func(content []byte) {
+		for _, index := range indexes {
+			index.write(content)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	for _, index := range indexes {
+		if len(index.rows) == 0 && !index.unsorted {
+			return index.deleted, nil
+		}
+	}
+	return nil, errors.New("the .ecx is not a sorted index")
+}
+
+// ecxDeletes collects the deleted needles of an .ecx. Read with a wrong row size,
+// live needles look deleted, but the rows are not sorted then.
+type ecxDeletes struct {
+	rowSize  int
+	rows     []byte // not read yet
+	last     types.NeedleId
+	started  bool
+	unsorted bool
+	deleted  []types.NeedleId
+}
+
+func (d *ecxDeletes) write(content []byte) {
+	if d.unsorted {
+		return
+	}
+	d.rows = append(d.rows, content...)
+	for ; len(d.rows) >= d.rowSize; d.rows = d.rows[d.rowSize:] {
+		id := types.BytesToNeedleId(d.rows[:types.NeedleIdSize])
+		if d.started && id <= d.last {
+			d.unsorted = true
+			return
+		}
+		d.started, d.last = true, id
+		if types.BytesToSize(d.rows[d.rowSize-types.SizeSize : d.rowSize]).IsDeleted() {
+			d.deleted = append(d.deleted, id)
+		}
+	}
+}
+
 // copyEcFile passes up to size bytes of an ec file to receive, which is called at
 // least once if the server has the file.
 func copyEcFile(grpcDialOption grpc.DialOption, server pb.ServerAddress, collection string, vid needle.VolumeId, ext string, size uint64, receive func(content []byte)) error {
-	return operation.WithVolumeServerClient(true, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-		stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	idle := time.AfterFunc(ecCopyIdleTimeout, func() {
+		cancel(fmt.Errorf("no answer for %v", ecCopyIdleTimeout))
+	})
+	defer idle.Stop()
+	err := operation.WithVolumeServerClient(true, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
 			VolumeId:                 uint32(vid),
 			Ext:                      ext,
 			CompactionRevision:       math.MaxUint32,
@@ -329,14 +396,20 @@ func copyEcFile(grpcDialOption grpc.DialOption, server pb.ServerAddress, collect
 			if err != nil {
 				return err
 			}
+			idle.Reset(ecCopyIdleTimeout)
 			receive(resp.FileContent)
 		}
 	})
+	if err != nil && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	return err
 }
 
 // deleteJournaledNeedles deletes needles in a normal volume. Those it does not
-// have, or has deleted, are no error.
-func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}) error {
+// have, or has deleted, are no error. It keeps those appended after
+// appendedByNs, unless that is zero.
+func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}, appendedByNs uint64) error {
 	fileIds := make([]string, 0, len(deleted))
 	for id := range deleted {
 		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
@@ -348,6 +421,7 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy
 				Fsync:            fsync,
+				AppendedByNs:     appendedByNs,
 			})
 			if err != nil {
 				return err
