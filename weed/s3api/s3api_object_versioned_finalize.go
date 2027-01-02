@@ -152,10 +152,7 @@ func (s3a *S3ApiServer) recoverUploadRemoval(owner pb.ServerAddress, routeKey, l
 	removal := s3a.removeUploadDirMutation(bucket, id, state.partEntries)
 	if state.objectName != "" {
 		removal.ConditionKey = state.objectDir + "/" + state.objectName
-		removal.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_EXISTS},
-			{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL, Fids: filer_pb.FileIdsString(state.finalParts)},
-		}}
+		removal.Condition = holdsChunksCondition(state.finalParts)
 	}
 	resp, err := s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{LockKey: lockKey, RouteKey: routeKey, Mutations: []*filer_pb.ObjectMutation{removal}})
 	if err != nil || resp.Error != "" {
@@ -163,6 +160,14 @@ func (s3a *S3ApiServer) recoverUploadRemoval(owner pb.ServerAddress, routeKey, l
 		return false
 	}
 	return true
+}
+
+// holdsChunksCondition requires an entry to exist, with exactly these chunks.
+func holdsChunksCondition(chunks []*filer_pb.FileChunk) *filer_pb.WriteCondition {
+	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_EXISTS},
+		{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL, Fids: filer_pb.FileIdsString(chunks)},
+	}}
 }
 
 // uploadExistsCondition requires the upload directory to still exist when the

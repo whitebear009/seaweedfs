@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -631,6 +632,73 @@ type faultLevelDBStore struct {
 	failChildrenDir util.FullPath
 	failDeletePath  util.FullPath
 	failUpdatePath  util.FullPath
+	// deletedBeforeFailure is a child that DeleteFolderChildren deletes before it fails, as
+	// a store that deletes them in batches.
+	deletedBeforeFailure util.FullPath
+	// commits are the changes under /buckets so far, those of one transaction together.
+	commits [][]storeChange
+	// afterFind, when set, runs after a lookup of path.
+	afterFind func(path util.FullPath)
+}
+
+// storeChange is a row that is written, or deleted if value is nil.
+type storeChange struct {
+	path     util.FullPath
+	value    []byte
+	children bool // the rows of the directory are deleted
+}
+
+type storeChangesKey struct{}
+
+func (f *faultLevelDBStore) noteChange(ctx context.Context, change storeChange) {
+	if !strings.HasPrefix(string(change.path), "/buckets/") {
+		return
+	}
+	if inTransaction, ok := ctx.Value(storeChangesKey{}).(*[]storeChange); ok {
+		*inTransaction = append(*inTransaction, change)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.commits = append(f.commits, []storeChange{change})
+}
+
+func (f *faultLevelDBStore) noteWrite(ctx context.Context, entry *filer.Entry) error {
+	value, err := entry.EncodeAttributesAndChunks()
+	if err == nil {
+		f.noteChange(ctx, storeChange{path: entry.FullPath, value: value})
+	}
+	return err
+}
+
+func (f *faultLevelDBStore) BeginTransaction(ctx context.Context) (context.Context, error) {
+	ctx, err := f.LevelDB2Store.BeginTransaction(ctx)
+	return context.WithValue(ctx, storeChangesKey{}, &[]storeChange{}), err
+}
+
+func (f *faultLevelDBStore) CommitTransaction(ctx context.Context) error {
+	err := f.LevelDB2Store.CommitTransaction(ctx)
+	if changes, _ := ctx.Value(storeChangesKey{}).(*[]storeChange); err == nil && changes != nil && len(*changes) > 0 {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.commits = append(f.commits, *changes)
+	}
+	return err
+}
+
+func (f *faultLevelDBStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	entry, err := f.LevelDB2Store.FindEntry(ctx, path)
+	if f.afterFind != nil {
+		f.afterFind(path)
+	}
+	return entry, err
+}
+
+func (f *faultLevelDBStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if err := f.LevelDB2Store.InsertEntry(ctx, entry); err != nil {
+		return err
+	}
+	return f.noteWrite(ctx, entry)
 }
 
 var (
@@ -660,9 +728,18 @@ func (f *faultLevelDBStore) DeleteFolderChildren(ctx context.Context, fullpath u
 	fail := f.failChildrenDir != "" && fullpath == f.failChildrenDir
 	f.mu.Unlock()
 	if fail {
+		if f.deletedBeforeFailure != "" {
+			if err := f.LevelDB2Store.DeleteEntry(ctx, f.deletedBeforeFailure); err != nil {
+				return err
+			}
+		}
 		return fmt.Errorf("injected DeleteFolderChildren failure on %s", fullpath)
 	}
-	return f.LevelDB2Store.DeleteFolderChildren(ctx, fullpath)
+	if err := f.LevelDB2Store.DeleteFolderChildren(ctx, fullpath); err != nil {
+		return err
+	}
+	f.noteChange(ctx, storeChange{path: fullpath, children: true})
+	return nil
 }
 
 func (f *faultLevelDBStore) DeleteEntry(ctx context.Context, fullpath util.FullPath) error {
@@ -672,7 +749,11 @@ func (f *faultLevelDBStore) DeleteEntry(ctx context.Context, fullpath util.FullP
 	if fail {
 		return fmt.Errorf("injected DeleteEntry failure on %s", fullpath)
 	}
-	return f.LevelDB2Store.DeleteEntry(ctx, fullpath)
+	if err := f.LevelDB2Store.DeleteEntry(ctx, fullpath); err != nil {
+		return err
+	}
+	f.noteChange(ctx, storeChange{path: fullpath})
+	return nil
 }
 
 func (f *faultLevelDBStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
@@ -682,7 +763,10 @@ func (f *faultLevelDBStore) UpdateEntry(ctx context.Context, entry *filer.Entry)
 	if fail {
 		return fmt.Errorf("injected UpdateEntry failure on %s", entry.FullPath)
 	}
-	return f.LevelDB2Store.UpdateEntry(ctx, entry)
+	if err := f.LevelDB2Store.UpdateEntry(ctx, entry); err != nil {
+		return err
+	}
+	return f.noteWrite(ctx, entry)
 }
 
 func (f *faultLevelDBStore) setUpdateFault(path util.FullPath) {
@@ -761,6 +845,13 @@ func (m *fakeOwnerMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedSe
 // upload u1 staged for b/a.bin (part 1 = requestedPartFid, part 2 = unrequestedPartFid).
 func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServer, *faultLevelDBStore, *fakeVolumeServer) {
 	t.Helper()
+	return newRealOwnerCompleteTestServerOf(t, "b", versioning)
+}
+
+// newRealOwnerCompleteTestServerOf is newRealOwnerCompleteTestServer with another bucket:
+// a filer makes no directories in one with a name as short as "b".
+func newRealOwnerCompleteTestServerOf(t *testing.T, bucket, versioning string) (*S3ApiServer, *faultLevelDBStore, *fakeVolumeServer) {
+	t.Helper()
 	volume := startFakeVolumeServer(t)
 
 	masterLis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -835,7 +926,7 @@ func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServ
 	s3a := newFailoverTestServer(t, filerAddr)
 	s3a.option.BucketsPath = "/buckets"
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+	s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Versioning: versioning})
 	routeToOwner(s3a)
 
 	ctx := context.Background()
@@ -846,10 +937,10 @@ func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServ
 	}
 	now := time.Now()
 	dirMode := os.ModeDir | 0755
-	for _, p := range []string{"/buckets", "/buckets/b", "/buckets/b/.uploads"} {
+	for _, p := range []string{"/buckets", "/buckets/" + bucket, "/buckets/" + bucket + "/.uploads"} {
 		insert(&filer.Entry{FullPath: util.FullPath(p), Attr: filer.Attr{Mode: dirMode, Mtime: now, Crtime: now}})
 	}
-	uploadDir := s3a.genUploadsFolder("b") + "/u1"
+	uploadDir := s3a.genUploadsFolder(bucket) + "/u1"
 	insert(&filer.Entry{
 		FullPath: util.FullPath(uploadDir),
 		Attr:     filer.Attr{Mode: dirMode, Mtime: now, Crtime: now},

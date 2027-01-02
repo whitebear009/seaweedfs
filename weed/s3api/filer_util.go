@@ -47,11 +47,16 @@ func (s3a *S3ApiServer) mkdirIf(ctx context.Context, parentDirectoryPath string,
 // bucket directory and upload directories are never created here: a missing
 // bucket fails the repair, as the filer would recreate it as a plain directory.
 func (s3a *S3ApiServer) ensureObjectParent(ctx context.Context, bucket, dir string) error {
+	return s3a.ensureObjectParentOn(ctx, s3a, bucket, dir)
+}
+
+// ensureObjectParentOn is ensureObjectParent through the filers of filerClient.
+func (s3a *S3ApiServer) ensureObjectParentOn(ctx context.Context, filerClient filer_pb.FilerClient, bucket, dir string) error {
 	bucketDir, uploads := s3a.bucketDir(bucket), s3a.genUploadsFolder(bucket)
 	if !strings.HasPrefix(dir, bucketDir+"/") || dir == uploads || strings.HasPrefix(dir, uploads+"/") {
 		return nil
 	}
-	if exists, err := filer_pb.Exists(ctx, s3a, s3a.bucketRoot(bucket), bucket, true); err != nil {
+	if exists, err := filer_pb.Exists(ctx, filerClient, s3a.bucketRoot(bucket), bucket, true); err != nil {
 		return err
 	} else if !exists {
 		return fmt.Errorf("bucket directory %s is missing", bucketDir)
@@ -61,10 +66,10 @@ func (s3a *S3ApiServer) ensureObjectParent(ctx context.Context, bucket, dir stri
 		if name == "" {
 			continue
 		}
-		if exists, err := filer_pb.Exists(ctx, s3a, parent, name, true); err != nil || !exists {
-			if err := filer_pb.MkdirExclusive(ctx, s3a, parent, name, nil); errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		if exists, err := filer_pb.Exists(ctx, filerClient, parent, name, true); err != nil || !exists {
+			if err := filer_pb.MkdirExclusive(ctx, filerClient, parent, name, nil); errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 				// A file left there by a failed promotion is not a directory a listing descends.
-				if exists, err = filer_pb.Exists(ctx, s3a, parent, name, true); err == nil && !exists {
+				if exists, err = filer_pb.Exists(ctx, filerClient, parent, name, true); err == nil && !exists {
 					err = fmt.Errorf("%s/%s is not a directory", parent, name)
 				}
 				if err != nil {
