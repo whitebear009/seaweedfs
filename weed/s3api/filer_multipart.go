@@ -1806,6 +1806,9 @@ func madeOfRequestedParts(object *filer_pb.Entry, completedPartMap map[int][]str
 // overwrittenSince reports whether folder, the directory of an object's versions, names
 // something as the latest that was stored after version.
 func (s3a *S3ApiServer) overwrittenSince(bucket, object string, folder, version *filer_pb.Entry) (bool, error) {
+	if len(version.Extended[s3_constants.ExtNoncurrentSinceNsKey]) > 0 {
+		return true, nil // it was the latest before, and this attribute has moved its stamp
+	}
 	latest := string(folder.GetExtended()[s3_constants.ExtLatestVersionIdKey])
 	var null *filer_pb.Entry // its id does not tell its time
 	var err error

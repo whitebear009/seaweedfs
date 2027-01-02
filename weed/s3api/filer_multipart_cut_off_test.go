@@ -334,6 +334,35 @@ func TestCompletionThatWasCutOffKeepsWhatCameLater(t *testing.T) {
 	}
 }
 
+// A completion that was answered is sent again after a null version replaced its version within
+// the same second. The version got its later stamp when it was marked noncurrent.
+func TestCompletionSentAgainKeepsNullVersionThatReplacedIt(t *testing.T) {
+	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
+	for name, stored := range map[string]func(time.Time, int64) []*filer.Entry{"null version": storedNullVersionOf, "delete marker": storedNullMarkerOf} {
+		t.Run(name, func(t *testing.T) {
+			c.t = t
+			c.store.restore(t, c.staged)
+			if _, code := c.complete(); code != s3err.ErrNone {
+				t.Fatalf("completion = %v", code)
+			}
+			_, ofUpload := c.ofUpload()
+			version := c.find(c.versions.Child(ofUpload[0]))
+			c.insert(stored(version.Mtime, version.CommitTsNs+1)...)
+			version.Extended[s3_constants.ExtNoncurrentSinceNsKey] = []byte("1")
+			version.CommitTsNs += 2
+			c.insert(version)
+			folder := c.find(c.versions)
+
+			if _, code := c.complete(); code != s3err.ErrNoSuchUpload {
+				t.Errorf("completion = %v, want NoSuchUpload", code)
+			}
+			if got := c.find(c.versions); !maps.EqualFunc(got.Extended, folder.Extended, slices.Equal) {
+				t.Errorf("the null version is not the latest any more: %v", got.Extended)
+			}
+		})
+	}
+}
+
 // Something is written to the key while the completion that was cut off is finished.
 func TestCompletionThatWasCutOffKeepsWhatComesMeanwhile(t *testing.T) {
 	c := newCutOffCompletion(t, s3_constants.VersioningEnabled)
