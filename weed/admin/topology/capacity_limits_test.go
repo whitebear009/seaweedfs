@@ -80,3 +80,38 @@ func singleDiskTopologyInfoForCapacityTest() *master_pb.TopologyInfo {
 		},
 	}
 }
+
+func TestCapacityLeavesOutTieredVolumes(t *testing.T) {
+	t.Parallel()
+	info := singleDiskTopologyInfoForCapacityTest()
+	disk := info.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].DiskInfos["hdd"]
+	disk.MaxVolumeCount, disk.VolumeCount = 10, 10
+	for id := range uint32(10) {
+		v := &master_pb.VolumeInformationMessage{Id: id + 1}
+		if id < 4 {
+			v.RemoteStorageName = "s3.default"
+		}
+		disk.VolumeInfos = append(disk.VolumeInfos, v)
+	}
+	disk.RemoteVolumeCount = 4
+	at := NewActiveTopology(0)
+	if err := at.UpdateTopology(info); err != nil {
+		t.Fatal(err)
+	}
+	if got := at.GetEffectiveAvailableCapacity("node-a", 0); got != 4 {
+		t.Errorf("room for %d volumes, want 4", got)
+	}
+	if got := at.GetEffectiveAvailableEcShardSlots("node-a", 0, 10); got != 40 {
+		t.Errorf("room for %d shards, want 40", got)
+	}
+	for name, disks := range map[string][]*DiskInfo{
+		"effective": at.GetDisksWithEffectiveCapacity(TaskTypeBalance, "", 1),
+		"planning":  at.GetDisksForPlanning(TaskTypeBalance, "", 1),
+	} {
+		if len(disks) != 1 {
+			t.Errorf("%s: %d disks with room", name, len(disks))
+		} else if got := disks[0].DiskInfo.FreeVolumeSlots(); got != 4 {
+			t.Errorf("%s: room for %d volumes, want 4", name, got)
+		}
+	}
+}

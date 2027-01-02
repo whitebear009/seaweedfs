@@ -746,7 +746,7 @@ func calculateBalanceScore(disk *topology.DiskInfo, sourceRack, sourceDC string,
 	// LoadCount is included so that disks already targeted by planned moves
 	// appear more utilized, naturally spreading work across targets.
 	if disk.DiskInfo.MaxVolumeCount > 0 {
-		effectiveVolumeCount := float64(disk.DiskInfo.VolumeCount) + float64(disk.LoadCount)
+		effectiveVolumeCount := float64(disk.DiskInfo.VolumeCount-disk.DiskInfo.RemoteVolumeCount) + float64(disk.LoadCount)
 		utilization := effectiveVolumeCount / float64(disk.DiskInfo.MaxVolumeCount)
 		score += (1.0 - utilization) * 50.0 // Up to 50 points for low utilization
 	}

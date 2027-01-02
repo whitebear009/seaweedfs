@@ -68,3 +68,12 @@ func TestParseVolumeIdsFlag(t *testing.T) {
 	_, err = ParseVolumeIdsFlag(" , ")
 	assert.Error(t, err)
 }
+
+func TestCountFreeShardSlotsWithTieredVolumes(t *testing.T) {
+	dn := &master_pb.DataNodeInfo{Id: "n1", DiskInfos: map[string]*master_pb.DiskInfo{
+		"": {MaxVolumeCount: 3, VolumeCount: 3, RemoteVolumeCount: 2},
+	}}
+	if got := CountFreeShardSlots(dn, types.HardDriveType); got != 20 {
+		t.Errorf("free shard slots = %d, want 20: two of the three volumes are in a remote tier", got)
+	}
+}

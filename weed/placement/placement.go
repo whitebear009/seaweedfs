@@ -82,7 +82,7 @@ func PickTarget(topo *master_pb.TopologyInfo, pref PlacementPreference) *master_
 			continue
 		}
 		d := n.disk(pref.DiskType)
-		if d == nil || d.VolumeCount >= d.MaxVolumeCount {
+		if d == nil || d.FreeVolumeSlots() <= 0 {
 			continue
 		}
 		if pref.Accept != nil && !pref.Accept(n.info, n.dc, n.rack) {
@@ -90,7 +90,7 @@ func PickTarget(topo *master_pb.TopologyInfo, pref PlacementPreference) *master_
 		}
 		c := candidate{node: n, busy: pref.Busy[n.info.Id]}
 		c.bytes, c.hasBytes = d.DiskFreeBytes, d.DiskTotalBytes != 0
-		c.slots = d.MaxVolumeCount - d.VolumeCount
+		c.slots = d.FreeVolumeSlots()
 		switch {
 		case srcRack != "" && n.rack == srcRack && n.dc == srcDc:
 			c.locality = 0

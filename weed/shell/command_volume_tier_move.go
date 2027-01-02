@@ -905,7 +905,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(ctx context.Context, 
 		var spare []location
 		for _, l := range allLocations {
 			d := l.dataNode.DiskInfos[string(toDiskType)]
-			if d != nil && d.VolumeCount < d.MaxVolumeCount && !l.dataNode.Maintenance && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
+			if d != nil && d.FreeVolumeSlots() > 0 && !l.dataNode.Maintenance && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
 				spare = append(spare, l)
 			}
 		}

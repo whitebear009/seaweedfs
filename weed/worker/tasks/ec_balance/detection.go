@@ -283,7 +283,7 @@ func buildBalancerTopology(topoInfo *master_pb.TopologyInfo, config *Config, all
 						fullDiskTypes[diskType] = true
 					}
 
-					fs := int(diskInfo.MaxVolumeCount-diskInfo.VolumeCount)*erasure_coding.DataShardsCount - countEcShards(diskInfo.EcShardInfos)
+					fs := int(diskInfo.FreeVolumeSlots())*erasure_coding.DataShardsCount - countEcShards(diskInfo.EcShardInfos)
 					if fs > 0 && !fullDiskTypes[diskType] {
 						freeSlots += fs
 						freeByType[diskType] += fs

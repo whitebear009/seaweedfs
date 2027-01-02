@@ -669,3 +669,14 @@ func TestVolumeSelectionReadCheckStopsWithContext(t *testing.T) {
 	assert.Empty(t, vids, "a volume whose read status is unknown stays")
 	assert.Less(t, time.Since(start), 10*time.Second, "the read check outlived its context")
 }
+
+func TestFreeSlotsLeaveOutVolumesInARemoteTier(t *testing.T) {
+	cold := types.ToDiskType("cold")
+	node := coldNode("a", 0)
+	assert.Zero(t, capacityByFreeVolumeCount(cold)(node))
+	assert.False(t, (&Node{info: node}).hasFreeVolumeSlot(cold))
+
+	node.DiskInfos["cold"].RemoteVolumeCount = 30
+	assert.EqualValues(t, 30, capacityByFreeVolumeCount(cold)(node))
+	assert.True(t, (&Node{info: node}).hasFreeVolumeSlot(cold))
+}

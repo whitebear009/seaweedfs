@@ -340,3 +340,16 @@ func TestGlobalMaxMovesPerRackBoundedByMaxResults(t *testing.T) {
 		t.Errorf("cap with unlimited results = %d, want 5000", got)
 	}
 }
+
+// The servers are at their limit, but half of their volumes are in a remote tier.
+func TestBuildBalancerTopologyLeavesOutTieredVolumes(t *testing.T) {
+	info := ecTopo("col1")
+	for _, rack := range info.DataCenterInfos[0].RackInfos {
+		disk := rack.DataNodeInfos[0].DiskInfos[""]
+		disk.VolumeCount, disk.RemoteVolumeCount = 100, 50
+	}
+	topo, _, _ := buildBalancerTopology(info, NewDefaultConfig(), nil)
+	if moves := ecbalancer.Plan(topo, ecbalancer.Options{ImbalanceThreshold: 0.01}); len(moves) == 0 {
+		t.Error("no moves for a volume with all shards in one rack")
+	}
+}

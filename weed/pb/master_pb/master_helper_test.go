@@ -383,3 +383,13 @@ func TestDiskInfoSplitByPhysicalDisk_findsDisksByTheirBytes(t *testing.T) {
 		t.Errorf("want 10 and 1000 bytes free, got %d and %d", got[0].DiskFreeBytes, got[1].DiskFreeBytes)
 	}
 }
+
+// A volume in a remote tier leaves its slot to another one, as in the master's count.
+func TestFreeVolumeSlotsLeaveOutTieredVolumes(t *testing.T) {
+	if got := (&DiskInfo{MaxVolumeCount: 5, VolumeCount: 5}).FreeVolumeSlots(); got != 0 {
+		t.Errorf("%d free slots on a full disk", got)
+	}
+	if got := (&DiskInfo{MaxVolumeCount: 5, VolumeCount: 9, RemoteVolumeCount: 6}).FreeVolumeSlots(); got != 2 {
+		t.Errorf("%d free slots, want 2 beside three local volumes", got)
+	}
+}

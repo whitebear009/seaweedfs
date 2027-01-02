@@ -430,6 +430,40 @@ func TestBalanceSkipsRemoteStorageVolumes(t *testing.T) {
 	}
 }
 
+// The servers have the same local volumes. What one of them has in a remote tier besides does
+// not make it the fuller one.
+func TestBalanceLeavesOutTheDataOfTieredVolumes(t *testing.T) {
+	const mb = 1024 * 1024
+	server := func(id string, firstVolume uint32, tiered int) *Node {
+		disk := &master_pb.DiskInfo{MaxVolumeCount: 10, VolumeCount: int64(4 + tiered), RemoteVolumeCount: int64(tiered)}
+		for i := range 4 + tiered {
+			volume := &master_pb.VolumeInformationMessage{Id: firstVolume + uint32(i), Size: 95 * mb}
+			if i >= 4 {
+				volume.RemoteStorageName = "s3.default"
+			}
+			disk.VolumeInfos = append(disk.VolumeInfos, volume)
+		}
+		node := &Node{info: &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"": disk}}, dc: "dc1", rack: "rack1"}
+		node.selectVolumes(func(*master_pb.VolumeInformationMessage) bool { return true })
+		return node
+	}
+	nodes := []*Node{server("tiered", 1, 6), server("plain", 100, 0)}
+	volumeReplicas := make(map[uint32][]*VolumeReplica)
+	for _, node := range nodes {
+		for _, volume := range node.info.DiskInfos[""].VolumeInfos {
+			loc := newLocation(node.dc, node.rack, node.info)
+			volumeReplicas[volume.Id] = []*VolumeReplica{{location: &loc, info: volume}}
+		}
+	}
+	c := &commandVolumeBalance{volumeSizeLimitMb: 100}
+	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes); err != nil {
+		t.Fatal(err)
+	}
+	if c.movedCount != 0 {
+		t.Errorf("%d volumes moved between servers that have four each", c.movedCount)
+	}
+}
+
 func TestVolumeBalanceMoveOptions(t *testing.T) {
 	options := volumeBalanceMoveOptions(&master_pb.VolumeInformationMessage{DiskType: "ssd"}, 1234)
 	assert.Equal(t, int64(1234), options.IoBytePerSecond)

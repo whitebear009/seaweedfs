@@ -6,6 +6,12 @@ func (v *VolumeLocation) IsEmptyUrl() bool {
 	return v.Url == "" || v.Url == ":0"
 }
 
+// FreeVolumeSlots is the number of volumes that the disk can still take, without regard to its
+// EC shards. Volumes in a remote tier take none of its MaxVolumeCount.
+func (d *DiskInfo) FreeVolumeSlots() int64 {
+	return d.MaxVolumeCount - (d.VolumeCount - d.RemoteVolumeCount)
+}
+
 // SplitByPhysicalDisk returns one DiskInfo per physical disk. The wire format
 // keys DataNodeInfo.DiskInfos by disk type, collapsing same-type disks into one
 // entry, so this rebuilds the per-disk view. MaxVolumeCountByDisk, when present,

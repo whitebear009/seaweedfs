@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -313,5 +314,18 @@ func TestPickTargetPicksABusyNodeWhenNoneIsIdle(t *testing.T) {
 	got := PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType, Busy: map[string]bool{"a1": true, "a2": true}})
 	if got.GetId() != "a2" {
 		t.Fatalf("got %q, want a2 -- with every node busy the emptiest still wins", got.GetId())
+	}
+}
+
+func TestPickTargetCountsOnlyLocalVolumes(t *testing.T) {
+	tiered := placementNode("a1", 10, 12, 0, 0)
+	tiered.DiskInfos["ssd"].RemoteVolumeCount = 9
+	topo := placementTopo(tiered, placementNode("a2", 10, 5, 0, 0), placementNode("a3", 10, 10, 0, 0))
+	var picked []string
+	for range 3 {
+		picked = append(picked, PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType}).GetId())
+	}
+	if want := []string{"a1", "a1", "a1"}; !slices.Equal(picked, want) {
+		t.Errorf("picked %v, want %v: a1 has 7 free slots, a2 has 5", picked, want)
 	}
 }

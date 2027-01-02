@@ -452,9 +452,13 @@ func capacityByMinVolumeDensity(diskType types.DiskType, volumeSizeLimitMb uint6
 	return density, load
 }
 
+// totalVolumeSize is how much data of volumes the server has on its disks: that of volumes in
+// a remote tier is elsewhere.
 func totalVolumeSize(diskInfo *master_pb.DiskInfo) (size uint64) {
 	for _, volumeInfo := range diskInfo.GetVolumeInfos() {
-		size += volumeInfo.Size
+		if volumeInfo.RemoteStorageName == "" {
+			size += volumeInfo.Size
+		}
 	}
 	return
 }
@@ -538,7 +542,7 @@ func capacityByFreeVolumeCount(diskType types.DiskType) CapacityFunc {
 		for _, ecShardInfo := range diskInfo.EcShardInfos {
 			ecShardCount += erasure_coding.GetShardCount(ecShardInfo)
 		}
-		return float64(diskInfo.MaxVolumeCount-diskInfo.VolumeCount) - float64(ecShardCount)/erasure_coding.DataShardsCount
+		return float64(diskInfo.FreeVolumeSlots()) - float64(ecShardCount)/erasure_coding.DataShardsCount
 	}
 }
 
@@ -559,7 +563,7 @@ func (n *Node) hasFreeVolumeSlot(diskType types.DiskType) bool {
 	if !found || diskInfo == nil {
 		return false
 	}
-	return diskInfo.VolumeCount < diskInfo.MaxVolumeCount
+	return diskInfo.FreeVolumeSlots() > 0
 }
 
 // diskBytes returns the node's physical disk capacity and free bytes for a disk

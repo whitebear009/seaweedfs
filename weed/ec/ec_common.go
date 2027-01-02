@@ -373,7 +373,7 @@ func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (c
 		return 0
 	}
 
-	slots := int(diskInfo.MaxVolumeCount-diskInfo.VolumeCount)*erasure_coding.DataShardsCount - CountShards(diskInfo.EcShardInfos)
+	slots := int(diskInfo.FreeVolumeSlots())*erasure_coding.DataShardsCount - CountShards(diskInfo.EcShardInfos)
 	if slots < 0 {
 		return 0
 	}

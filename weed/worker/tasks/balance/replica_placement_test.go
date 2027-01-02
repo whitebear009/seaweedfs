@@ -286,3 +286,13 @@ func TestCreateBalanceTask_SkipsWhenTargetViolatesPlacement(t *testing.T) {
 		t.Fatalf("expected no task when the chosen target violates replica placement, got task=%v dest=%s", task != nil, destination)
 	}
 }
+
+func TestCalculateBalanceScoreLeavesOutTieredVolumes(t *testing.T) {
+	score := func(volumes, remote int64) float64 {
+		disk := &topology.DiskInfo{DataCenter: "dc1", Rack: "r1", DiskInfo: &master_pb.DiskInfo{MaxVolumeCount: 100, VolumeCount: volumes, RemoteVolumeCount: remote}}
+		return calculateBalanceScore(disk, "r1", "dc1", 0, rp(t, "001"))
+	}
+	if tiered, plain := score(90, 60), score(30, 0); tiered != plain {
+		t.Errorf("30 local and 60 tiered volumes score %v, 30 local ones %v", tiered, plain)
+	}
+}

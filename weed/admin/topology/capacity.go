@@ -83,7 +83,7 @@ func (at *ActiveTopology) GetEffectiveAvailableEcShardSlots(nodeID string, diskI
 	}
 
 	info := disk.DiskInfo.DiskInfo
-	base := info.MaxVolumeCount - info.VolumeCount
+	base := info.FreeVolumeSlots()
 	if base <= 0 && !at.slotsReported && info.MaxVolumeCount == 0 && info.VolumeCount == 0 &&
 		len(info.VolumeInfos) == 0 && len(info.EcShardInfos) == 0 {
 		// Freshly started empty servers can report max=0 before publishing concrete
@@ -174,7 +174,7 @@ func (at *ActiveTopology) GetDisksWithEffectiveCapacity(taskType TaskType, exclu
 				diskInfoCopy := &master_pb.DiskInfo{
 					DiskId:            disk.DiskInfo.DiskInfo.DiskId,
 					MaxVolumeCount:    disk.DiskInfo.DiskInfo.MaxVolumeCount,
-					VolumeCount:       disk.DiskInfo.DiskInfo.MaxVolumeCount - int64(effectiveCapacity.VolumeSlots),
+					VolumeCount:       disk.DiskInfo.DiskInfo.MaxVolumeCount + disk.DiskInfo.DiskInfo.RemoteVolumeCount - int64(effectiveCapacity.VolumeSlots),
 					VolumeInfos:       disk.DiskInfo.DiskInfo.VolumeInfos,
 					EcShardInfos:      disk.DiskInfo.DiskInfo.EcShardInfos,
 					RemoteVolumeCount: disk.DiskInfo.DiskInfo.RemoteVolumeCount,
@@ -241,7 +241,7 @@ func (at *ActiveTopology) GetDisksForPlanning(taskType TaskType, excludeNodeID s
 				diskInfoCopy := &master_pb.DiskInfo{
 					DiskId:            disk.DiskInfo.DiskInfo.DiskId,
 					MaxVolumeCount:    disk.DiskInfo.DiskInfo.MaxVolumeCount,
-					VolumeCount:       disk.DiskInfo.DiskInfo.MaxVolumeCount - int64(planningCapacity.VolumeSlots),
+					VolumeCount:       disk.DiskInfo.DiskInfo.MaxVolumeCount + disk.DiskInfo.DiskInfo.RemoteVolumeCount - int64(planningCapacity.VolumeSlots),
 					VolumeInfos:       disk.DiskInfo.DiskInfo.VolumeInfos,
 					EcShardInfos:      disk.DiskInfo.DiskInfo.EcShardInfos,
 					RemoteVolumeCount: disk.DiskInfo.DiskInfo.RemoteVolumeCount,
@@ -288,7 +288,7 @@ func (at *ActiveTopology) getPlanningCapacityUnsafe(disk *activeDisk) StorageSlo
 		return StorageSlotChange{}
 	}
 
-	baseAvailableVolumes := disk.DiskInfo.DiskInfo.MaxVolumeCount - disk.DiskInfo.DiskInfo.VolumeCount
+	baseAvailableVolumes := disk.DiskInfo.DiskInfo.FreeVolumeSlots()
 
 	// Use the centralized helper function to calculate task storage impact
 	totalImpact := at.calculateTaskStorageImpact(disk)
@@ -362,7 +362,7 @@ func (at *ActiveTopology) getEffectiveAvailableCapacityUnsafe(disk *activeDisk) 
 		return StorageSlotChange{}
 	}
 
-	baseAvailable := disk.DiskInfo.DiskInfo.MaxVolumeCount - disk.DiskInfo.DiskInfo.VolumeCount
+	baseAvailable := disk.DiskInfo.DiskInfo.FreeVolumeSlots()
 	if baseAvailable <= 0 && !at.slotsReported &&
 		disk.DiskInfo.DiskInfo.MaxVolumeCount == 0 &&
 		disk.DiskInfo.DiskInfo.VolumeCount == 0 &&
