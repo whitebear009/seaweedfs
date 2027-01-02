@@ -30,11 +30,11 @@ func TestObservationStore_DuplicateSlotKeysRefused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, base := dupStore(t)
-			if _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base, Slots: []SlotFact{slotWith("recovery_stalled")}}); err != nil {
+			if _, _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base, Slots: []SlotFact{slotWith("recovery_stalled")}}); err != nil {
 				t.Fatal(err)
 			}
 			rev := s.Snapshot().revision
-			tr, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base.Add(time.Second), Slots: tc.slots})
+			tr, _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base.Add(time.Second), Slots: tc.slots})
 			if !errors.Is(err, ErrInvalidObservation) {
 				t.Fatalf("duplicate slot keys: err=%v; want ErrInvalidObservation", err)
 			}
@@ -57,13 +57,13 @@ func TestObservationStore_UniqueMultiSlotTransitions(t *testing.T) {
 	s, base := dupStore(t)
 	a := SlotFact{VolumeID: "v1", ReplicaID: "r1", DataAddr: "d", CtrlAddr: "c", Reachable: true, Eligible: true}
 	b := SlotFact{VolumeID: "v2", ReplicaID: "r1", DataAddr: "d2", CtrlAddr: "c2", Reachable: true, Eligible: true}
-	if _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base, Slots: []SlotFact{a, b}}); err != nil {
+	if _, _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base, Slots: []SlotFact{a, b}}); err != nil {
 		t.Fatal(err)
 	}
 	a2, b2 := a, b
 	a2.Eligible, a2.UnhealthyReason = false, "recovery_stalled"
 	b2.Eligible, b2.UnhealthyReason = false, "role_admission_failed"
-	tr, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base.Add(time.Second), Slots: []SlotFact{a2, b2}})
+	tr, _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base.Add(time.Second), Slots: []SlotFact{a2, b2}})
 	if err != nil {
 		t.Fatal(err)
 	}

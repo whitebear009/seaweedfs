@@ -84,7 +84,7 @@ func TestAnRF1PrimaryAwaitsItsOwnStoreBeforeServing(t *testing.T) {
 	line := waitAuthorityLine(t, h.Publisher(), "vol-rf1")
 	fact := func() *control.AssignmentFact {
 		return (&services{host: h}).assignmentFact(adapter.AssignmentInfo{VolumeID: "vol-rf1", ReplicaID: line.ReplicaID,
-			Epoch: line.Epoch, EndpointVersion: line.EndpointVersion, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr})
+			Epoch: line.Epoch, EndpointVersion: line.EndpointVersion, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr}, nil)
 	}
 	if f := fact(); f.GetReplicaStoresAwaited() != 1 || f.GetReplicaStoresInitial() != 1 {
 		t.Fatalf("a new RF1 volume's first assignment awaits %d of %d stores; want its own (1 of 1)", f.GetReplicaStoresAwaited(), f.GetReplicaStoresInitial())

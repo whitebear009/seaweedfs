@@ -52,6 +52,7 @@ func newMasterHost(t *testing.T, retryWindow time.Duration) *master.Host {
 	if err != nil {
 		t.Fatalf("master.New: %v", err)
 	}
+	m.SetPromotionEvidenceProvider(m.NewRoundPromotionEvidenceProvider("best-effort", nil)) // as blockmaster does
 	m.Start()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

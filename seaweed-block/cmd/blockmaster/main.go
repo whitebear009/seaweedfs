@@ -382,6 +382,14 @@ func run(f flags) int {
 	// Every promotion decides on the probe round's answers: each candidate
 	// answers a fresh round over its authenticated node stream.
 	h.SetPromotionEvidenceProvider(h.NewRoundPromotionEvidenceProvider(f.launcherReplicationAck, nil))
+	// Other replicas are refused before the first record is written.
+	if len(clusterImport.Placements) > 0 && h.Lifecycle() != nil {
+		if err := h.Lifecycle().Placements.CheckMembers(placementPlans(h.Lifecycle(), clusterImport.Placements)); err != nil {
+			fmt.Fprintln(os.Stderr, "blockmaster:", err)
+			_ = h.Close(context.Background())
+			return 1
+		}
+	}
 	if len(clusterImport.Volumes) > 0 {
 		if err := importLifecycleVolumes(h, clusterImport.Volumes); err != nil {
 			fmt.Fprintln(os.Stderr, "blockmaster:", err)
@@ -542,6 +550,13 @@ func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.Placeme
 	if stores == nil {
 		return fmt.Errorf("lifecycle placement import requires --lifecycle-store")
 	}
+	if err := stores.Placements.ImportPlans(placementPlans(stores, intents)); err != nil {
+		return fmt.Errorf("import lifecycle placement seeds: %w", err)
+	}
+	return nil
+}
+
+func placementPlans(stores *master.LifecycleStores, intents []lifecycle.PlacementIntent) []lifecycle.PlacementPlan {
 	plans := make([]lifecycle.PlacementPlan, 0, len(intents))
 	for _, intent := range intents {
 		if stores.Deletions.Reserved(intent.VolumeID) {
@@ -563,10 +578,7 @@ func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.Placeme
 		}
 		plans = append(plans, plan)
 	}
-	if err := stores.Placements.ImportPlans(plans); err != nil {
-		return fmt.Errorf("import lifecycle placement seeds: %w", err)
-	}
-	return nil
+	return plans
 }
 
 func runLifecycleProductLoop(h *master.Host, interval time.Duration) {

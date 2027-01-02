@@ -51,6 +51,7 @@ func lineOf(t *testing.T, h *Host, replica, server string) func(want string) {
 func TestAReplicaThatReportsLateIsAddedToTheAssignment(t *testing.T) {
 	h := newBootGraceMaster(t, Config{Freshness: authority.FreshnessConfig{FreshnessWindow: 2 * time.Second}}) // no heartbeat is fresh
 	defer closeTestMaster(t, h)
+	h.SetPromotionEvidenceProvider(staticPromotionProbe{result: PromotionProbeResult{AckProfile: "best_effort"}}) // the primary's line needs no peer
 	report := func(sentAt time.Time) (sentAgain bool) {
 		t.Helper()
 		again := h.attest.watch("vol-rf3")

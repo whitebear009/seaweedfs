@@ -42,6 +42,7 @@ type PlacementIntentStore struct {
 	dir                  string
 	writeErr             error // failed persistence requires reopen before another mutation
 	onPersistenceFailure PersistenceFailureHandler
+	lineState            func(volumeID string) LineState // nil: this store serves no authority
 	records              map[string]PlacementIntent
 	published            sync.Map // committed immutable PlacementIntent values; renewal never takes mu
 }
@@ -103,6 +104,9 @@ func (s *PlacementIntentStore) ApplyPlan(plan PlacementPlan) (PlacementIntent, e
 	// Equal input already has a durable record; preserve it on restart.
 	if old, ok := s.records[intent.VolumeID]; ok && old.DesiredRF == intent.DesiredRF && slices.Equal(old.Slots, intent.Slots) {
 		return copyPlacementIntent(old), nil
+	}
+	if err := s.checkMembersLocked(intent); err != nil {
+		return PlacementIntent{}, err
 	}
 	if err := s.putLocked(intent); err != nil {
 		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
@@ -294,6 +298,9 @@ func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
 		if ok && old.DesiredRF == intent.DesiredRF && slices.Equal(old.Slots, intent.Slots) {
 			delete(changed, intent.VolumeID)
 			continue
+		}
+		if err := s.checkMembersLocked(intent); err != nil {
+			return err
 		}
 		changed[intent.VolumeID] = intent
 	}

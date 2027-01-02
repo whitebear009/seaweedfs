@@ -15,14 +15,14 @@ func TestAssignmentFactKeepsCapturedMoveOwnerWithoutReadableJournal(t *testing.T
 	for _, owner := range []string{"s2", ""} {
 		t.Run("owner="+owner, func(t *testing.T) {
 			info := adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 2, EndpointVersion: 1, ServerID: owner, OwnerFromMove: true}
-			fact := (&services{host: h}).assignmentFact(info)
+			fact := (&services{host: h}).assignmentFact(info, nil)
 			if fact.ServerId != owner {
 				t.Fatalf("captured owner %q relabelled %q from placement while journal unavailable", owner, fact.ServerId)
 			}
 		})
 	}
 	initial := adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1}
-	if got := (&services{host: h}).assignmentFact(initial).ServerId; got != "s1" {
+	if got := (&services{host: h}).assignmentFact(initial, nil).ServerId; got != "s1" {
 		t.Fatalf("move-less initial placement owner: %q", got)
 	}
 }

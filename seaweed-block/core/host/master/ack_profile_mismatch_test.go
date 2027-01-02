@@ -164,7 +164,7 @@ func TestAssignmentNamesTheMastersAckProfile(t *testing.T) {
 	for flag, want := range map[string]string{"sync-quorum": "sync_quorum", "best-effort": "best_effort", "sync-all": "sync_all"} {
 		h := &Host{boot: &bootstrap.DurableAuthorityBootstrap{Publisher: authority.NewPublisher(authority.NewStaticDirective(nil))}, topo: authority.AcceptedTopology{Volumes: []authority.VolumeExpected{{VolumeID: "v", Slots: []authority.ExpectedSlot{{ReplicaID: "r1", ServerID: "s1"}}}}}}
 		h.promotionProber = &roundEvidenceProvider{ackProfile: flag}
-		fact := (&services{host: h}).assignmentFact(adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
+		fact := (&services{host: h}).assignmentFact(adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1}, nil)
 		if fact.GetAckProfile() != want {
 			t.Fatalf("--launcher-replication-ack=%s: assignment names %q; want %q", flag, fact.GetAckProfile(), want)
 		}

@@ -189,12 +189,12 @@ func (h *ObservationHost) IngestHeartbeat(msg HeartbeatMessage) error {
 }
 
 // IngestHeartbeatWithHealthTransitions is IngestHeartbeat returning the
-// accepted slot health transitions (ObservationStore
+// accepted slot health transitions and the returned slots (ObservationStore
 // .IngestWithHealthTransitions).
-func (h *ObservationHost) IngestHeartbeatWithHealthTransitions(msg HeartbeatMessage) ([]SlotHealthTransition, error) {
+func (h *ObservationHost) IngestHeartbeatWithHealthTransitions(msg HeartbeatMessage) (changed []SlotHealthTransition, returned []SlotFact, err error) {
 	obs, err := HeartbeatToObservation(msg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return h.store.IngestWithHealthTransitions(obs)
 }

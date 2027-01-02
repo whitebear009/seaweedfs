@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -370,6 +371,22 @@ func New(cfg Config) (*Host, error) {
 		lifecycleStores.Placements.SetPersistenceFailureHandler(persistenceFailure)
 		lifecycleStores.Volumes.SetPersistenceFailureHandler(persistenceFailure)
 	}
+	if lifecycleStores != nil {
+		unreadable := authority.UnreadableLines(boot.ReloadSkips)
+		lifecycleStores.Placements.SetLineState(func(volume string) lifecycle.LineState {
+			if _, ok := boot.Publisher.PublishedAuthorityLine(volume); ok { // takes the leaf lock only
+				return lifecycle.HasLine
+			}
+			if unreadable(volume) {
+				return lifecycle.LineUnknown
+			}
+			return lifecycle.NoLine
+		})
+		if err := checkTopologyMembers(cfg.Topology, lifecycleStores); err != nil {
+			_ = boot.Close()
+			return nil, fmt.Errorf("master.New: %w", err)
+		}
+	}
 	// A new cluster starts at the current level: with no prior
 	// state in any master store (no authority record reloaded or skipped, no
 	// attestation file, no volume, node, placement or deletion in the
@@ -513,7 +530,37 @@ func New(cfg Config) (*Host, error) {
 	for _, e := range boot.ReloadSkips {
 		lg.Printf("blockmaster: reload skip: %v", e)
 	}
+	for _, v := range cfg.Topology.Volumes {
+		if len(v.Slots) < 2 {
+			continue
+		}
+		if lifecycleStores != nil {
+			if _, placed := lifecycleStores.Placements.GetPlacement(v.VolumeID); placed {
+				continue // compared above
+			}
+		}
+		lg.Printf("blockmaster: volume=%s: its replicas are taken from the topology file as they are, there is no record to compare them with; do not change them for a volume with data", v.VolumeID)
+	}
 	return h, nil
+}
+
+// checkTopologyMembers compares the accepted topology, which counts before
+// the placement, with the placement of each volume that has one
+// (INV-PLACEMENT-MEMBERS-FIXED-001). A deleted volume is not placed again.
+func checkTopologyMembers(topology authority.AcceptedTopology, stores *LifecycleStores) error {
+	var plans []lifecycle.PlacementPlan
+	for _, v := range topology.Volumes {
+		if _, placed := stores.Placements.GetPlacement(v.VolumeID); !placed || stores.Deletions.Reserved(v.VolumeID) {
+			continue
+		}
+		plan := lifecycle.PlacementPlan{VolumeID: v.VolumeID, DesiredRF: len(v.Slots)}
+		for _, slot := range v.Slots {
+			plan.Candidates = append(plan.Candidates, lifecycle.PlacementCandidate{VolumeID: v.VolumeID, ServerID: slot.ServerID,
+				ReplicaID: slot.ReplicaID, Source: lifecycle.PlacementSourceExistingReplica})
+		}
+		plans = append(plans, plan)
+	}
+	return stores.Placements.CheckMembers(plans)
 }
 
 func openLifecycleStores(dir string) (*LifecycleStores, error) {
@@ -622,35 +669,39 @@ func (h *Host) Lifecycle() *LifecycleStores { return h.lifecycle }
 // merge fresh observed slots from the observation store; assignment
 // authority still comes from the publisher/controller, not this helper.
 func (h *Host) replicaSlotsFor(volumeID string) []string {
-	for _, v := range h.topo.Volumes {
-		if v.VolumeID != volumeID {
-			continue
+	var out []string
+	for _, slot := range h.placedSlots(volumeID) {
+		if slot.ReplicaID != "" {
+			out = appendReplicaID(out, slot.ReplicaID)
 		}
-		out := make([]string, 0, len(v.Slots))
-		for _, s := range v.Slots {
-			out = append(out, s.ReplicaID)
-		}
+	}
+	static := slices.ContainsFunc(h.topo.Volumes, func(v authority.VolumeExpected) bool { return v.VolumeID == volumeID })
+	if h.lifecycle == nil || h.obs == nil || static {
 		return out
 	}
-	var out []string
-	if h.lifecycle != nil && h.lifecycle.Placements != nil {
-		if placement, ok := h.lifecycle.Placements.GetPlacement(volumeID); ok {
-			for _, slot := range placement.Slots {
-				if slot.ReplicaID != "" {
-					out = appendReplicaID(out, slot.ReplicaID)
-				}
-			}
-		}
-	}
-	if h.lifecycle != nil && h.obs != nil {
-		for _, replicaID := range h.obs.Store().ReplicaIDsForVolume(volumeID) {
-			out = appendReplicaID(out, replicaID)
-		}
-	}
-	if len(out) == 0 {
-		return nil
+	for _, replicaID := range h.obs.Store().ReplicaIDsForVolume(volumeID) {
+		out = appendReplicaID(out, replicaID)
 	}
 	return out
+}
+
+// placedSlots returns the slots of a volume's static topology, else of its
+// placement: every one, also one whose replica has no name yet.
+func (h *Host) placedSlots(volumeID string) []lifecycle.PlacementSlotIntent {
+	for _, v := range h.topo.Volumes {
+		if v.VolumeID == volumeID {
+			out := make([]lifecycle.PlacementSlotIntent, 0, len(v.Slots))
+			for _, slot := range v.Slots {
+				out = append(out, lifecycle.PlacementSlotIntent{ServerID: slot.ServerID, ReplicaID: slot.ReplicaID})
+			}
+			return out
+		}
+	}
+	if h.lifecycle == nil || h.lifecycle.Placements == nil {
+		return nil
+	}
+	placement, _ := h.lifecycle.Placements.GetPlacement(volumeID)
+	return placement.Slots
 }
 
 func appendReplicaID(in []string, replicaID string) []string {
@@ -729,7 +780,11 @@ func (h *Host) Close(ctx context.Context) error {
 	if h.statusHTTP != nil {
 		statusErr = h.closeStatusHTTP(ctx)
 	}
-	h.obs.Stop()
+	if h.started.Load() {
+		h.obs.Stop()
+	} else {
+		_ = h.ln.Close() // a start refused before Start: nothing runs that could be joined
+	}
 
 	done := make(chan struct{})
 	go func() {

@@ -1,6 +1,7 @@
 package authority
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -300,6 +301,29 @@ func windowsDirSync(dir string, record DurableRecord) error {
 	return nil
 }
 
+// SkippedRecord is a volume's authority record that LoadWithSkips could not
+// read. That volume may have a line.
+type SkippedRecord struct {
+	File string
+	Err  error
+}
+
+func (s *SkippedRecord) Error() string { return s.File + ": " + s.Err.Error() }
+func (s *SkippedRecord) Unwrap() error { return s.Err }
+
+// UnreadableLines tells for each volume whether its record is among the
+// skips of a reload. Other skips, as of lost ranges, are no volume's line.
+func UnreadableLines(skips []error) func(volumeID string) bool {
+	files := map[string]bool{}
+	for _, skip := range skips {
+		var record *SkippedRecord
+		if errors.As(skip, &record) {
+			files[record.File] = true
+		}
+	}
+	return func(volumeID string) bool { return files[encodeVolumeIDForFilename(volumeID)+storeFileExtension] }
+}
+
 // Load returns every record currently in the store. Records
 // that fail integrity (corrupt envelope, checksum mismatch,
 // VolumeID / filename mismatch) are skipped; an accompanying
@@ -347,7 +371,7 @@ func (s *FileAuthorityStore) LoadWithSkips() ([]DurableRecord, []error, error) {
 		path := filepath.Join(s.dir, name)
 		raw, rerr := os.ReadFile(path)
 		if rerr != nil {
-			skips = append(skips, fmt.Errorf("%s: read: %w", name, rerr))
+			skips = append(skips, &SkippedRecord{name, fmt.Errorf("read: %w", rerr)})
 			continue
 		}
 		// We don't try to reverse-encode the filename; the
@@ -357,13 +381,13 @@ func (s *FileAuthorityStore) LoadWithSkips() ([]DurableRecord, []error, error) {
 		// different name, that's a corruption signal.
 		rec, derr := decodeEnvelope(raw, "")
 		if derr != nil {
-			skips = append(skips, fmt.Errorf("%s: %w", name, derr))
+			skips = append(skips, &SkippedRecord{name, derr})
 			continue
 		}
 		// Filename / VolumeID consistency check (encoded form).
 		if encodeVolumeIDForFilename(rec.VolumeID) != encodedVolumeID {
-			skips = append(skips, fmt.Errorf("%s: %w: filename does not match VolumeID %q",
-				name, ErrCorruptRecord, rec.VolumeID))
+			skips = append(skips, &SkippedRecord{name, fmt.Errorf("%w: filename does not match VolumeID %q",
+				ErrCorruptRecord, rec.VolumeID)})
 			continue
 		}
 		records = append(records, rec)

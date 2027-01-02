@@ -1,6 +1,7 @@
 package master
 
 import (
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -11,7 +12,9 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
-func formatReviewLineRig(t *testing.T) *isolationRig {
+// formatReviewLineRig is a master whose volume "v" has a line before it
+// starts, on placed or, without them, on node-b alone.
+func formatReviewLineRig(t *testing.T, placed ...lifecycle.PlacementCandidate) *isolationRig {
 	t.Helper()
 	dir := upgradedStoreDir(t)
 	disk, err := authority.NewFileAuthorityStore(dir)
@@ -27,9 +30,21 @@ func formatReviewLineRig(t *testing.T) *isolationRig {
 	if err := disk.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := newIsolationRig(t, false, dir, t.TempDir())
+	stores := t.TempDir()
+	if len(placed) > 0 {
+		before, err := lifecycle.OpenPlacementIntentStore(filepath.Join(stores, "placements"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := before.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "v", DesiredRF: len(placed), Candidates: placed}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := newIsolationRig(t, false, dir, stores)
 	r.createVolume(t, "v")
-	r.place(t, "v", "node-b")
+	if len(placed) == 0 {
+		r.place(t, "v", "node-b")
+	}
 	r.createVolume(t, "sibling")
 	r.place(t, "sibling", "node-b")
 	r.m.Publisher().FinalizeFormatLevel()
@@ -83,12 +98,9 @@ func TestFormatReassignUsesItsOwnReportDespiteAnOldSibling(t *testing.T) {
 	if !finalizeServingChild(t) {
 		return
 	}
-	r := formatReviewLineRig(t)
-	if _, err := r.m.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "v", DesiredRF: 2, Candidates: []lifecycle.PlacementCandidate{
-		{VolumeID: "v", ServerID: "node-b", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica},
-		{VolumeID: "v", ServerID: "node-c", ReplicaID: "r2", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
-		t.Fatal(err)
-	}
+	r := formatReviewLineRig(t,
+		lifecycle.PlacementCandidate{VolumeID: "v", ServerID: "node-b", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica},
+		lifecycle.PlacementCandidate{VolumeID: "v", ServerID: "node-c", ReplicaID: "r2", Source: lifecycle.PlacementSourceExistingReplica})
 	for name, ask := range map[string]authority.AssignmentAsk{
 		"heal":     {VolumeID: "v", ReplicaID: "r1", DataAddr: hbPorts["node-b"][0], CtrlAddr: hbPorts["node-b"][1], Intent: authority.IntentReassign},
 		"failover": {VolumeID: "v", ReplicaID: "r2", DataAddr: hbPorts["node-c"][0], CtrlAddr: hbPorts["node-c"][1], Intent: authority.IntentReassign},

@@ -110,7 +110,7 @@ func TestObservationStore_MixedSlotReportKeepsOnlyNewerFacts(t *testing.T) {
 	s := NewObservationStore(FreshnessConfig{FreshnessWindow: 10 * time.Second}, func() time.Time { return now })
 	report := func(at time.Duration, slots ...SlotFact) []SlotHealthTransition {
 		t.Helper()
-		tr, err := s.IngestWithHealthTransitions(Observation{ServerID: "one-host", ObservedAt: base.Add(at), Slots: slots})
+		tr, _, err := s.IngestWithHealthTransitions(Observation{ServerID: "one-host", ObservedAt: base.Add(at), Slots: slots})
 		if err != nil {
 			t.Fatal(err)
 		}

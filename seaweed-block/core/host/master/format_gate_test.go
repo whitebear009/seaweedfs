@@ -185,7 +185,7 @@ func TestAssignmentFactCarriesTheFormatLevel(t *testing.T) {
 	svc := &services{host: r.m}
 	for _, level := range []uint32{0, 1} {
 		r.m.format.v.Store(level)
-		if got := svc.assignmentFact(adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 1}).GetFormatLevel(); got != level {
+		if got := svc.assignmentFact(adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 1}, nil).GetFormatLevel(); got != level {
 			t.Fatalf("level %d: AssignmentFact.format_level = %d", level, got)
 		}
 	}

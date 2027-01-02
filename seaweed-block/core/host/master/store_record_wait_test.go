@@ -11,7 +11,7 @@ import (
 
 func factFor(h *Host, line authority.AuthorityBasis) (awaited, initial uint32, stores map[string][]byte) {
 	fact := (&services{host: h}).assignmentFact(adapter.AssignmentInfo{VolumeID: "vol-rf3", ReplicaID: line.ReplicaID,
-		Epoch: line.Epoch, EndpointVersion: line.EndpointVersion, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr})
+		Epoch: line.Epoch, EndpointVersion: line.EndpointVersion, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr}, h.placedSlots("vol-rf3"))
 	stores = map[string][]byte{}
 	for _, p := range fact.GetPeers() {
 		stores[p.GetReplicaId()] = p.GetStoreId()

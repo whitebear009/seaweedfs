@@ -62,6 +62,9 @@ func reportReadsLevel(t *testing.T, addr, server, replica, data, ctrl string) {
 // readyGate is a promotion gate whose candidates all answered ready.
 type readyGate struct{}
 
+// AckProfile: without one a primary with peers gets no line.
+func (readyGate) AckProfile() string { return "sync_all" }
+
 func (readyGate) ProbePromotionCandidates(_ string, _ authority.AuthorityBasis, cs []authority.ReplicaCandidate) (master.PromotionProbeResult, error) {
 	res := master.PromotionProbeResult{AckProfile: "sync_all", SyncAckKnown: true}
 	for _, c := range cs {
@@ -120,7 +123,7 @@ func TestProviderBackendReopensAfterRealMasterFailover(t *testing.T) {
 	if _, err = m.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "v1", DesiredRF: 2, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "v1", ServerID: "s1", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}, {VolumeID: "v1", ServerID: "s2", ReplicaID: "r2", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
 		t.Fatal(err)
 	}
-	h, err := volume.New(volume.Config{MasterAddr: m.Addr(), ServerID: "s1", VolumeID: "v1", ReplicaID: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102", HeartbeatInterval: time.Hour, EnableT1Readiness: true})
+	h, err := volume.New(volume.Config{MasterAddr: m.Addr(), ServerID: "s1", VolumeID: "v1", ReplicaID: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102", HeartbeatInterval: time.Hour, EnableT1Readiness: true, AckProfile: "sync_all"})
 	if err != nil {
 		t.Fatal(err)
 	}

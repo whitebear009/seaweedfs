@@ -129,6 +129,27 @@ Do these steps before you start blockvolume:
            server_id: s1
    ```
 
+   **Never change the replicas of a volume that has data and more than one
+   replica:** no other server, no other replica name, not more and not fewer
+   of them, also not when you change between `--topology` and
+   `--cluster-spec`. With `--topology` alone blockmaster has no record to
+   compare the file with and takes it as it is. The primary can then count a
+   replica that does not hold the data, and a takeover can lose acknowledged
+   writes. At each start blockmaster logs one line for each such volume:
+   `its replicas are taken from the topology file as they are`.
+
+   With a record, blockmaster refuses other replicas: `the replicas of a
+   volume with an authority line do not change`. You can also see this
+   refusal without having changed them:
+   - **The volume's authority record cannot be read.** The start logs
+     `reload skip:` and the file. If its replicas are not recorded either,
+     the volume is given none. Put a good copy of the file back and restart
+     blockmaster. Never remove the file while the volume has data: the volume
+     would count as new, and acknowledged writes can be lost. Without a good
+     copy the volume stays held; do not try to free it, ask for help.
+   - **A volume with more than one replica was deleted and is created again
+     under the same name.** The old line is kept. Use another name.
+
 2. **Start blockmaster with the file and the matching slot count.**
    `--expected-slots-per-volume` must equal the number of slots of each
    volume: `1` here (the default is `3`).

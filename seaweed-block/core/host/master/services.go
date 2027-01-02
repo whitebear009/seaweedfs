@@ -742,10 +742,10 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 		lastEpoch uint64
 		lastEV    uint64
 		sentAny   bool
-		// current rebuilds the fact of the last line sent (no local copy of
-		// the assignment: only the publisher mints one).
-		current func() *control.AssignmentFact
 	)
+	// The sender keeps the line that the publisher delivered: only the
+	// publisher mints one.
+	sender := &lineSender{s: s, self: req.ReplicaId, stream: stream}
 	// A change of the volume's store record re-sends the current fact: its
 	// descriptors carry the recorded stores (the same generation; the
 	// primary updates its peers' expected stores in place). So does the
@@ -760,10 +760,8 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 			return nil
 		case <-storesChanged:
 			storesChanged = s.host.attest.watch(req.VolumeId)
-			if current != nil {
-				if err := stream.Send(current()); err != nil {
-					return err
-				}
+			if err := sender.send(); err != nil {
+				return err
 			}
 		case info, ok := <-merged:
 			if !ok {
@@ -798,10 +796,9 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 
 			lastEpoch = info.Epoch
 			lastEV = info.EndpointVersion
-			current = func() *control.AssignmentFact { return s.assignmentFact(info) }
 			sentAny = true
-			fact := s.assignmentFact(info)
-			if err := stream.Send(fact); err != nil {
+			sender.line, sender.waits = &info, false
+			if err := sender.send(); err != nil {
 				return err
 			}
 		}
@@ -1034,54 +1031,18 @@ func generationFitsUint32(epoch, endpointVersion uint64) (reason string, ok bool
 	return "", true
 }
 
-// collectPeers builds the AssignmentFact.peers list for a volume.
-// Topology membership is the allow-list — only declared slot
-// members can appear in peers (never accumulate from arbitrary
-// observed nodes).
-//
-// Per-slot resolution:
-//
-//  1. AUTHORITY path: for slots whose authority is published (the
-//     bound replica + any historically-bound replicas with retained
-//     records), pull DataAddr/CtrlAddr from `LastPublished` (this
-//     is the freshest authoritative addr — refreshed via
-//     IntentRefreshEndpoint).
-//
-//  2. OBSERVATION path: for slots that ARE declared in topology
-//     but have NO published authority line (the common case for
-//     supporting replicas — Publisher.apply only mints for the
-//     bound replica), pull DataAddr/CtrlAddr from the observation
-//     store's freshest non-expired heartbeat. pub.state stays
-//     authority-only; observation does not mint presence records.
-//
-// Both paths stamp peer.Epoch / peer.EndpointVersion with the
-// SUBSCRIBING PRIMARY's lineage, NOT the peer's own. Rationale:
-// the descriptor's Epoch/EV become the live-ship lineage downstream
-// at ReplicaPeer construction; live ships travel under primary's
-// authority. Using a retained historical LastPublished epoch/EV
-// for the peer would mis-stamp frames against the current
-// authority and break the replica's apply gate.
-//
-// Fail-closed cases (slot is skipped, NOT silently substituted):
-//   - slot is the self replica (primary doesn't ship to itself)
-//   - slot has no published line AND no fresh observation
-//   - observation exists but reports empty DataAddr (unusable)
-//   - observation exists but is expired (now > ExpiresAt) — stale
-//     heartbeat addrs are unsafe for live dial
-//
-// Without this fallback, a cross-host replicated write would hang at
-// fsync barrier because primary's peers list is empty and nothing
-// fans out.
-func (s *services) collectPeers(volumeID string, selfInfo adapter.AssignmentInfo) []*control.ReplicaDescriptor {
-	slots := s.host.replicaSlotsFor(volumeID)
-	if len(slots) == 0 {
+// collectPeers builds the AssignmentFact.peers list for a volume from the
+// slots of its placement or static topology, which are the allow-list: no
+// other replica that reports becomes a peer.
+func (s *services) collectPeers(volumeID string, selfInfo adapter.AssignmentInfo, placed []lifecycle.PlacementSlotIntent) []*control.ReplicaDescriptor {
+	if len(placed) == 0 {
 		return nil
 	}
-	var obsStore *authority.ObservationStore
+	var obsStore peerObservation
 	if s.host.obs != nil {
 		obsStore = s.host.obs.Store()
 	}
-	peers := resolvePeers(slots, selfInfo, volumeID, s.host.boot.Publisher, obsStore)
+	peers := resolvePeers(placed, selfInfo, volumeID, s.host.boot.Publisher, obsStore)
 	for _, p := range peers {
 		if id, ok := s.host.AttestedStore(volumeID, p.ReplicaId); ok {
 			p.StoreId = append([]byte(nil), id[:]...)
@@ -1099,72 +1060,73 @@ type peerLookup interface {
 
 // peerObservation is the narrow read interface resolvePeers needs
 // from the observation store. *authority.ObservationStore satisfies
-// it; tests substitute a stub. nil is permitted (fail-closed: only
-// path-1 published peers will resolve).
+// it; tests substitute a stub. nil is permitted: no report counts.
 type peerObservation interface {
-	SlotFact(volumeID, replicaID string) (authority.SlotFact, bool)
+	SlotFactOnServer(serverID, volumeID, replicaID string) (authority.SlotFact, bool)
+	LastReportOnServer(serverID, volumeID, replicaID string) (authority.SlotFact, bool)
 }
 
-// resolvePeers implements the peer-set construction policy. Pure
-// function; testable without constructing a full Host.
+// resolvePeers names the placed replicas other than the line's own whose
+// address is known, each with the address that it has on the server on which
+// it is placed (INV-AUTH-LINE-PEERS-ARE-PLACED-001). A replica name is no
+// identity: another server that reports it, even later, neither supplies an
+// address nor counts as the replica. Per slot:
 //
-// LINEAGE RULE: peer descriptor
-// Epoch/EndpointVersion ALWAYS comes from the subscribing primary's
-// own line, regardless of whether the peer's address came from
-// authority publication (path 1) or observation (path 2).
-// Rationale: the peer descriptor is consumed by the primary's
-// ReplicaPeer constructor to stamp live-ship frames; live-ship is
-// always under PRIMARY's lineage. A retained historical
-// LastPublished line for the peer (e.g., r2 was previously bound
-// before reassignment to r1) carries r2's old Epoch/EV — using
-// those as the live-ship lineage would mis-stamp frames against
-// the current authority and the replica's apply gate would reject.
-// Authority/observation supplies ADDRESSES; subscriber lineage
-// stamps EPOCH/EV.
+//  1. the fresh report of its server;
+//  2. without one, the replica's last published line, if that line went to
+//     this server: a former primary stays a peer while it is away.
 //
-// PATH RULE: path 1 (authority) is preferred over path 2
-// (observation) when both have data, because authority has the
-// live-current DataAddr/CtrlAddr (refreshed via IntentRefreshEndpoint),
-// whereas observation may show a stale address from before a
-// re-bind.
-func resolvePeers(slots []string, selfInfo adapter.AssignmentInfo, volumeID string, pub peerLookup, obsStore peerObservation) []*control.ReplicaDescriptor {
-	peers := make([]*control.ReplicaDescriptor, 0, len(slots))
-	for _, rid := range slots {
-		if rid == selfInfo.ReplicaID {
+// Neither: the slot is left out. Its next report re-sends the fact, which
+// then names it.
+//
+// LINEAGE RULE: a descriptor's Epoch/EndpointVersion always comes from the
+// line that is sent, never from the peer's own: live-ship frames travel under
+// the primary's line, and the replica's apply gate refuses another one.
+func resolvePeers(placed []lifecycle.PlacementSlotIntent, selfInfo adapter.AssignmentInfo, volumeID string, pub peerLookup, obsStore peerObservation) []*control.ReplicaDescriptor {
+	peers := make([]*control.ReplicaDescriptor, 0, len(placed))
+	for _, slot := range placed {
+		if slot.ReplicaID == "" || slot.ReplicaID == selfInfo.ReplicaID {
 			continue
 		}
-		// Path 1: published authority line — use authority addrs,
-		// stamp subscriber lineage.
-		if info, ok := pub.LastPublished(volumeID, rid); ok {
-			peers = append(peers, &control.ReplicaDescriptor{
-				ReplicaId:       info.ReplicaID,
-				Epoch:           selfInfo.Epoch,
-				EndpointVersion: selfInfo.EndpointVersion,
-				DataAddr:        info.DataAddr,
-				CtrlAddr:        info.CtrlAddr,
-			})
+		data, ctrl, ok := peerAddress(slot, volumeID, pub, obsStore)
+		if !ok {
 			continue
 		}
-		// Path 2: observation-only — use heartbeat addrs, stamp
-		// subscriber lineage. Same rationale as path 1.
-		if obsStore != nil {
-			if slot, ok := obsStore.SlotFact(volumeID, rid); ok {
-				peers = append(peers, &control.ReplicaDescriptor{
-					ReplicaId:       rid,
-					Epoch:           selfInfo.Epoch,
-					EndpointVersion: selfInfo.EndpointVersion,
-					DataAddr:        slot.DataAddr,
-					CtrlAddr:        slot.CtrlAddr,
-				})
-				continue
-			}
-		}
-		// Else: fail-closed skip. Slot is declared in topology but
-		// neither authority nor observation has a usable address yet
-		// (cold-start before heartbeat lands, or replica down). Its
-		// next heartbeat re-sends the fact, which then includes it.
+		peers = append(peers, &control.ReplicaDescriptor{
+			ReplicaId:       slot.ReplicaID,
+			Epoch:           selfInfo.Epoch,
+			EndpointVersion: selfInfo.EndpointVersion,
+			DataAddr:        data,
+			CtrlAddr:        ctrl,
+		})
 	}
 	return peers
+}
+
+func peerAddress(slot lifecycle.PlacementSlotIntent, volumeID string, pub peerLookup, obsStore peerObservation) (data, ctrl string, ok bool) {
+	if obsStore != nil {
+		if r, ok := obsStore.SlotFactOnServer(slot.ServerID, volumeID, slot.ReplicaID); ok {
+			return r.DataAddr, r.CtrlAddr, true
+		}
+	}
+	line, ok := pub.LastPublished(volumeID, slot.ReplicaID)
+	if !ok {
+		return "", "", false
+	}
+	if line.ServerID != "" || line.OwnerFromMove {
+		return line.DataAddr, line.CtrlAddr, line.ServerID == slot.ServerID
+	}
+	// The line records no server: its address has to be one that this server
+	// is known to have had for the replica.
+	if line.DataAddr == slot.DataAddr && line.CtrlAddr == slot.CtrlAddr {
+		return line.DataAddr, line.CtrlAddr, true
+	}
+	if obsStore != nil {
+		if r, ok := obsStore.LastReportOnServer(slot.ServerID, volumeID, slot.ReplicaID); ok && r.DataAddr == line.DataAddr && r.CtrlAddr == line.CtrlAddr {
+			return line.DataAddr, line.CtrlAddr, true
+		}
+	}
+	return "", "", false
 }
 
 // heartbeatFromWire is the wire -> authority-layer translator.
@@ -1264,24 +1226,12 @@ func statusUnhealthyReplicas(obs *authority.ObservationHost, volumeID string, re
 func (h *Host) ingestHeartbeatRecordingHealth(msg authority.HeartbeatMessage) error {
 	h.healthMu.Lock()
 	defer h.healthMu.Unlock()
-	fresh := func(slot authority.HeartbeatSlot) bool {
-		_, ok := h.obs.Store().SlotFactOnServer(msg.ServerID, slot.VolumeID, slot.ReplicaID)
-		return ok
-	}
-	var unheard []authority.HeartbeatSlot // the peer lists leave these replicas out until this report
-	for _, slot := range msg.Slots {
-		if !fresh(slot) {
-			unheard = append(unheard, slot)
-		}
-	}
-	transitions, err := h.obs.IngestHeartbeatWithHealthTransitions(msg)
+	transitions, returned, err := h.obs.IngestHeartbeatWithHealthTransitions(msg)
 	if err != nil {
 		return err
 	}
-	for _, slot := range unheard {
-		if fresh(slot) { // not from a clock that is behind by more than the window
-			h.attest.wake(slot.VolumeID)
-		}
+	for _, slot := range returned { // a peer list built without their reports leaves them out
+		h.attest.wake(slot.VolumeID)
 	}
 	for _, tr := range transitions {
 		if tr.New == "" {
@@ -1315,7 +1265,7 @@ func (h *Host) lineAckProfile() string {
 }
 
 // assignmentFact encodes one captured publication at the stream boundary.
-func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.AssignmentFact {
+func (s *services) assignmentFact(info adapter.AssignmentInfo, placed []lifecycle.PlacementSlotIntent) *control.AssignmentFact {
 	fact := &control.AssignmentFact{
 		VolumeId:           info.VolumeID,
 		ReplicaId:          info.ReplicaID,
@@ -1344,7 +1294,7 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 	// above guarantees each fits in uint32 so no aliasing.
 	// Monotonic across process lifetimes because Epoch/EV are
 	// durable authority facts preserved across master restart.
-	fact.Peers = s.collectPeers(info.VolumeID, info)
+	fact.Peers = s.collectPeers(info.VolumeID, info, placed)
 	fact.PeerSetGeneration = (info.Epoch << 32) | info.EndpointVersion
 	if s.host.attest != nil {
 		waiting, initial := s.host.attest.awaited(info.VolumeID, s.host.replicaSlotsFor(info.VolumeID))

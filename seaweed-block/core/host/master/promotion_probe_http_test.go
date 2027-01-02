@@ -83,6 +83,8 @@ type workloadPlanPromotionEvidenceProvider struct {
 	attested   func(volumeID, replicaID string) (storage.StoreID, bool)
 }
 
+func (p *workloadPlanPromotionEvidenceProvider) AckProfile() string { return p.ackProfile }
+
 func (p *workloadPlanPromotionEvidenceProvider) ProbePromotionCandidates(volumeID string, current authority.AuthorityBasis, candidates []authority.ReplicaCandidate) (PromotionProbeResult, error) {
 	// A volume absent from RequiredLSNByVolume has an unknown required
 	// frontier, not a zero one.

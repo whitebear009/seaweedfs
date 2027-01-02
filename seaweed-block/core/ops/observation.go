@@ -33,6 +33,9 @@ const (
 	// A fencing round ended without a publication and the line's primary
 	// did not answer ready to continue: the volume waits for either.
 	ReasonFenceRoundIncomplete = "fence_round_incomplete"
+	// The line of the volume's primary names fewer peers than the ack profile
+	// needs, for want of fresh reports: the primary is not sent it yet.
+	ReasonTooFewReplicasReported = "too_few_replicas_reported"
 	// The volume's ack profile is best_effort: a write may be acknowledged
 	// by the primary alone, so no replica is promoted in its place
 	// automatically, and the operator's failover refuses it: the volume

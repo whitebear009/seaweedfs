@@ -3,6 +3,7 @@ package authority
 import (
 	"errors"
 	"log"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -236,7 +237,20 @@ func (s *ObservationStore) SlotFactOnServer(serverID, volumeID, replicaID string
 		return SlotFact{}, false
 	}
 	for _, slot := range obs.Slots {
-		if slot.VolumeID == volumeID && slot.ReplicaID == replicaID && !slotExpired(slot, obs, now) && slot.DataAddr != "" && slot.CtrlAddr != "" {
+		if slot.VolumeID == volumeID && slot.ReplicaID == replicaID && countsAsReport(slot, obs, now) {
+			return cloneSlot(slot), true
+		}
+	}
+	return SlotFact{}, false
+}
+
+// LastReportOnServer is serverID's last report of the slot, also one that ran
+// out: where that server had the replica, not that it is there.
+func (s *ObservationStore) LastReportOnServer(serverID, volumeID, replicaID string) (SlotFact, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, slot := range s.observations[serverID].Slots {
+		if slot.VolumeID == volumeID && slot.ReplicaID == replicaID {
 			return cloneSlot(slot), true
 		}
 	}
@@ -346,7 +360,7 @@ var ErrInvalidObservation = errors.New("observation_store: invalid observation")
 // observation are accepted independently. No error is returned for
 // superseded reports.
 func (s *ObservationStore) Ingest(obs Observation) error {
-	_, err := s.ingest(obs)
+	_, _, err := s.ingest(obs)
 	return err
 }
 
@@ -365,16 +379,18 @@ type SlotHealthTransition struct {
 // from the accepted mutation itself under the store lock, every slot
 // whose unhealthy reason changed. A refused (older) observation returns
 // none, and expiry never produces one: only an accepted report does.
-func (s *ObservationStore) IngestWithHealthTransitions(obs Observation) ([]SlotHealthTransition, error) {
+// returned are the slots whose report counts now and did not at the moment
+// it was replaced: there was none, it had run out, or it named no address.
+func (s *ObservationStore) IngestWithHealthTransitions(obs Observation) (changed []SlotHealthTransition, returned []SlotFact, err error) {
 	return s.ingest(obs)
 }
 
-func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, error) {
+func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, []SlotFact, error) {
 	if obs.ServerID == "" {
-		return nil, ErrInvalidObservation
+		return nil, nil, ErrInvalidObservation
 	}
 	if obs.ObservedAt.IsZero() {
-		return nil, ErrInvalidObservation
+		return nil, nil, ErrInvalidObservation
 	}
 	// One fact per volume/replica slot: a report that names a slot twice
 	// is refused before any mutation, so storage and health transitions
@@ -383,7 +399,7 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 	for _, slot := range obs.Slots {
 		k := slotKey(slot)
 		if _, dup := seen[k]; dup {
-			return nil, ErrInvalidObservation
+			return nil, nil, ErrInvalidObservation
 		}
 		seen[k] = struct{}{}
 	}
@@ -448,7 +464,7 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 	}
 	if len(obs.Slots) > 0 && len(accepted) == 0 {
 		s.mu.Unlock()
-		return nil, nil
+		return nil, nil, nil
 	}
 	obs.Slots = accepted
 	if hadPrev {
@@ -474,7 +490,11 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 	}
 	s.indexServerLocked(obs.ServerID, prev.Slots, obs.Slots)
 	s.scheduleLocked(obs.ServerID, obs, now)
+	var returned []SlotFact
 	for _, slot := range accepted {
+		if countsAsReport(slot, obs, now) && !slices.ContainsFunc(prev.Slots, func(p SlotFact) bool { return slotKey(p) == slotKey(slot) && countsAsReport(p, prev, now) }) {
+			returned = append(returned, cloneSlot(slot))
+		}
 		s.receivedAt[[3]string{obs.ServerID, slot.VolumeID, slot.ReplicaID}] = now
 	}
 	s.observations[obs.ServerID] = obs
@@ -490,7 +510,13 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 	if fn != nil {
 		fn()
 	}
-	return transitions, nil
+	return transitions, returned, nil
+}
+
+// countsAsReport reports whether a slot's report has not run out at now and
+// names both addresses.
+func countsAsReport(slot SlotFact, obs Observation, now time.Time) bool {
+	return slot.DataAddr != "" && slot.CtrlAddr != "" && !slotExpired(slot, obs, now)
 }
 
 func mergeServerSlots(prev []SlotFact, next []SlotFact) []SlotFact {
