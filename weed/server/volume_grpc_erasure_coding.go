@@ -1856,13 +1856,7 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		}
 	}
 
-	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
-	// re-encode cannot mistake a stale .ecsum for protection.
-	removeBitrotSidecars(dataBaseFileName)
-	if indexBaseFileName != dataBaseFileName {
-		removeBitrotSidecars(indexBaseFileName)
-	}
-
+	// The .ecsum goes with the shards: ec.decode mounts them again if it fails later.
 	return &volume_server_pb.VolumeEcShardsToVolumeResponse{}, nil
 }
 

@@ -9928,19 +9928,7 @@ impl EcDecodeJob {
             tracing::error!(volume_id = vid.0, error = %e, "compact decoded volume");
         }
 
-        // The EC generation is gone; a stale .ecsum must not pass for the
-        // protection of a later re-encode.
-        let mut sidecar_dirs = vec![&dat_dir];
-        if ecx_dir != dat_dir {
-            sidecar_dirs.push(&ecx_dir);
-        }
-        for dir in sidecar_dirs {
-            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
-            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
-                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
-            }
-        }
-
+        // The .ecsum goes with the shards: ec.decode mounts them again if it fails later.
         Ok(())
     }
 }
@@ -24144,45 +24132,31 @@ mod tests {
         );
     }
 
-    /// A decode drops the bitrot sidecars beside the .dat and the .ecx, as Go
-    /// does, so a stale .ecsum cannot vouch for a later re-encode.
+    /// The bitrot sidecar goes with the shards, not with the decode: ec.decode
+    /// mounts the shards again if it fails later. Without an EC config in the
+    /// .vif it is the only record of their layout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_volume_ec_shards_to_volume_removes_bitrot_sidecars() {
-        let (service, _tmp, data, idx, _) = make_split_idx_ec_decode_service(&[], false).await;
-        assert!(
-            std::path::Path::new(&format!("{data}/1.ecsum")).exists(),
-            "precondition: the encode wrote a generation-0 sidecar"
-        );
-        let idx_sidecar = format!("{idx}/1.ecsum.v3");
-        let other_volume = format!("{data}/2.ecsum");
-        std::fs::write(&idx_sidecar, b"x").unwrap();
-        std::fs::write(&other_volume, b"x").unwrap();
+    async fn test_volume_ec_shards_to_volume_keeps_the_bitrot_sidecar_of_the_shards() {
+        let (service, _tmp, data, _idx, _) = make_split_idx_ec_decode_service(&[], false).await;
+        let sidecar = format!("{data}/1.ecsum");
 
         service
             .volume_ec_shards_to_volume(ec_shards_to_volume_request())
             .await
             .unwrap();
-
-        assert!(!std::path::Path::new(&format!("{data}/1.ecsum")).exists());
-        assert!(!std::path::Path::new(&idx_sidecar).exists());
-        assert!(std::path::Path::new(&other_volume).exists());
-    }
-
-    /// Only the .dat and .ecx dirs are swept: with the .ecx beside the shards,
-    /// the idx dir is not one of them.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_volume_ec_shards_to_volume_sweeps_sidecars_beside_dat_and_ecx_only() {
-        let (service, _tmp, data, idx, _) = make_split_idx_ec_decode_service(&[], true).await;
-        let idx_sidecar = format!("{idx}/1.ecsum");
-        std::fs::write(&idx_sidecar, b"x").unwrap();
+        assert!(std::path::Path::new(&sidecar).exists());
 
         service
-            .volume_ec_shards_to_volume(ec_shards_to_volume_request())
+            .volume_ec_shards_delete(Request::new(
+                volume_server_pb::VolumeEcShardsDeleteRequest {
+                    volume_id: 1,
+                    shard_ids: (0..14).collect(),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap();
-
-        assert!(!std::path::Path::new(&format!("{data}/1.ecsum")).exists());
-        assert!(std::path::Path::new(&idx_sidecar).exists());
+        assert!(!std::path::Path::new(&sidecar).exists());
     }
 
     /// A data shard that fails its .ecsum checksum must fail the decode and
