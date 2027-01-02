@@ -371,6 +371,16 @@ func listenGrpc(t *testing.T) net.Listener {
 	return listener
 }
 
+// forgetFilerAfterTest keeps the calls b is still retrying when the test ends
+// away from a later test's filer, which may get the same port.
+func forgetFilerAfterTest(t *testing.T, b *MessageQueueBroker) {
+	t.Cleanup(func() {
+		b.filersLock.Lock()
+		defer b.filersLock.Unlock()
+		b.currentFiler = ""
+	})
+}
+
 func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 	// decoded log chunks are cached by file id, which each fixture numbers anew
 	filer.ResetLogCacheForTesting()
@@ -418,6 +428,7 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 		topicCache:        map[string]*topicCacheEntry{},
 		localTopicManager: topic.NewLocalTopicManager(),
 	}
+	forgetFilerAfterTest(t, b)
 	b.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: b.GetGrpcDialOption,
 		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },

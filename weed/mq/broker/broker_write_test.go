@@ -82,6 +82,7 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 				currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
 				flushCtx:       flushCtx,
 			}
+			forgetFilerAfterTest(t, b)
 			fence := topic.NewPartitionFence(topic.PartitionFencePath(fenceTestTopic, fenceTestPartition), 0, "token")
 			flush := b.genLogFlushFunc(fenceTestTopic, fenceTestPartition, fence)
 			logBuffer := log_buffer.NewLogBuffer("test", time.Hour, flush, nil, nil)

@@ -518,7 +518,7 @@ func TestDrainLeavesAnUnstoredRangeToItsFollower(t *testing.T) {
 	flushCtx, flushCancel := context.WithCancel(context.Background())
 	defer flushCancel()
 	leader.flushCtx = flushCtx
-	follower := otherBroker(leader, &mq_pb.ConfigureTopicResponse{})
+	follower := otherBroker(t, leader, &mq_pb.ConfigureTopicResponse{})
 	follower.flushCtx = context.Background()
 	followerAddr, _ := startFollower(t, follower)
 

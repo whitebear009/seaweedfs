@@ -40,7 +40,7 @@ func assignments(partitions []topic.Partition, leader string) (out []*mq_pb.Brok
 }
 
 // otherBroker is a second broker on first's filer, holding no partitions.
-func otherBroker(first *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) *MessageQueueBroker {
+func otherBroker(t *testing.T, first *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) *MessageQueueBroker {
 	b := &MessageQueueBroker{
 		option:            &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17778},
 		grpcDialOption:    first.grpcDialOption,
@@ -49,6 +49,7 @@ func otherBroker(first *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) 
 		localTopicManager: topic.NewLocalTopicManager(),
 		topicCache:        map[string]*topicCacheEntry{fenceTestTopic.String(): {conf: conf, expiresAt: time.Now().Add(time.Hour)}},
 	}
+	forgetFilerAfterTest(t, b)
 	b.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: b.GetGrpcDialOption,
 		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },
@@ -86,7 +87,7 @@ func repartitioned(t *testing.T, records int) (*fencingFiler, *MessageQueueBroke
 		t.Fatal(err)
 	}
 	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(2, 2*time.Second.Nanoseconds()), "127.0.0.1:17777")}
-	return f, otherBroker(first, conf), old
+	return f, otherBroker(t, first, conf), old
 }
 
 func fetch(t *testing.T, b *MessageQueueBroker, p topic.Partition, from int64) *mq_pb.FetchMessageResponse {

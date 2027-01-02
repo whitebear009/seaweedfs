@@ -57,6 +57,7 @@ func startBroker(t *testing.T, filer pb.ServerAddress, serve func(*MessageQueueB
 		localTopicManager: topic.NewLocalTopicManager(),
 		topicCache:        map[string]*topicCacheEntry{},
 	}
+	forgetFilerAfterTest(t, b)
 	b.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: b.GetGrpcDialOption,
 		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },
@@ -164,7 +165,7 @@ func TestJoiningBrokerBecomesAFollower(t *testing.T) {
 	// its own accessor, as the balancer's tracks filer health unsynchronized
 	reader := &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: balancer.GetGrpcDialOption,
-		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{balancer.currentFiler} },
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{balancer.GetFiler()} },
 	}
 	storedAssignment := func() *mq_pb.BrokerPartitionAssignment {
 		t.Helper()

@@ -34,6 +34,7 @@ func newPeer(t *testing.T, b *MessageQueueBroker) *MessageQueueBroker {
 		localTopicManager: topic.NewLocalTopicManager(),
 		topicCache:        map[string]*topicCacheEntry{},
 	}
+	forgetFilerAfterTest(t, p)
 	p.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: p.GetGrpcDialOption,
 		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{p.GetFiler()} },
