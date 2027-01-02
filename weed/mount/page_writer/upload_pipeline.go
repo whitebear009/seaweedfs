@@ -34,14 +34,16 @@ type UploadPipeline struct {
 	// and each leaves the list when its own upload is done.
 	sealedChunks        map[LogicChunkIndex][]*SealedChunk
 	activeReadChunks    map[LogicChunkIndex]int
-	readerCountCond     *sync.Cond
 	accountant          *WriteBufferAccountant
-	lastWriteChunkIndex int64 // atomic: highest LogicChunkIndex written
+	lastWriteChunkIndex atomic.Int64 // highest LogicChunkIndex written
 }
 
 type SealedChunk struct {
 	chunk            PageChunk
 	referenceCounter int // track uploading or reading processes
+	// stored is set once the upload is done. Only reads that began before may
+	// still need the chunk. Guarded by chunksLock.
+	stored bool
 	// masked holds the file ranges that chunks sealed after this one wrote and
 	// have attached to the file while this one still uploads: a read takes
 	// those bytes from the stored chunks, not from this chunk's older copy.
@@ -84,7 +86,7 @@ func (sc *SealedChunk) FreeReference(messageOnFree string) {
 // (SaveDataAt, moveToSealed, Shutdown) can read up.accountant without
 // any synchronization.
 func NewUploadPipeline(writers *util.LimitedConcurrentExecutor, chunkSize int64, saveToStorageFn SaveToStorageFunc, bufferChunkLimit int, swapFileDir string, accountant *WriteBufferAccountant) *UploadPipeline {
-	t := &UploadPipeline{
+	return &UploadPipeline{
 		ChunkSize:           chunkSize,
 		writableChunks:      make(map[LogicChunkIndex]PageChunk),
 		sealedChunks:        make(map[LogicChunkIndex][]*SealedChunk),
@@ -97,8 +99,6 @@ func NewUploadPipeline(writers *util.LimitedConcurrentExecutor, chunkSize int64,
 		swapFile:            NewSwapFile(swapFileDir, chunkSize),
 		accountant:          accountant,
 	}
-	t.readerCountCond = sync.NewCond(&t.chunksLock)
-	return t
 }
 
 // swapRefusalBackoff is how long a file keeps chunks bound for its swap file
@@ -132,11 +132,11 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 
 	// track write frontier for proactive flushing (CAS to avoid regression)
 	for {
-		old := atomic.LoadInt64(&up.lastWriteChunkIndex)
+		old := up.lastWriteChunkIndex.Load()
 		if int64(logicChunkIndex) <= old {
 			break
 		}
-		if atomic.CompareAndSwapInt64(&up.lastWriteChunkIndex, old, int64(logicChunkIndex)) {
+		if up.lastWriteChunkIndex.CompareAndSwap(old, int64(logicChunkIndex)) {
 			break
 		}
 	}
@@ -466,6 +466,17 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		// first add to the file chunks
 		sealedChunk.chunk.SaveContent(up.saveToStorageFn)
 
+		// Then remove it from the sealed chunks, before a flush goes on: the
+		// flush may move these bytes in the file, or take others' for them. If
+		// reads hold the chunk, the last one removes it.
+		up.chunksLock.Lock()
+		sealedChunk.stored = true
+		if !up.IsLocked(logicChunkIndex) {
+			up.unindexStoredLocked(logicChunkIndex)
+		}
+		sealedChunk.FreeReference(fmt.Sprintf("%s finished uploading chunk %d", up.filepath, logicChunkIndex))
+		up.chunksLock.Unlock()
+
 		// notify waiting process
 		newCount := atomic.AddInt32(&up.uploaderCount, -1)
 		glog.V(4).Infof("%s uploaderCount %d --> %d", up.filepath, newCount+1, newCount)
@@ -475,18 +486,6 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		up.uploaderCountCond.L.Lock()
 		up.uploaderCountCond.Broadcast()
 		up.uploaderCountCond.L.Unlock()
-
-		// wait for readers
-		up.chunksLock.Lock()
-		defer up.chunksLock.Unlock()
-		for up.IsLocked(logicChunkIndex) {
-			up.readerCountCond.Wait()
-		}
-
-		// then remove from sealed chunks
-		up.unindexLocked(logicChunkIndex, sealedChunk)
-		sealedChunk.FreeReference(fmt.Sprintf("%s finished uploading chunk %d", up.filepath, logicChunkIndex))
-
 	}
 	if up.uploaders == nil { // no limit
 		go upload()
@@ -494,6 +493,16 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		up.uploaders.Execute(upload)
 	}
 	up.chunksLock.Lock()
+}
+
+// unindexStoredLocked removes the chunks of logicChunkIndex whose uploads are
+// done. No read may hold them.
+func (up *UploadPipeline) unindexStoredLocked(logicChunkIndex LogicChunkIndex) {
+	for _, sealedChunk := range up.sealedChunks[logicChunkIndex] {
+		if sealedChunk.stored {
+			up.unindexLocked(logicChunkIndex, sealedChunk)
+		}
+	}
 }
 
 // unindexLocked removes sealedChunk, whose upload is done, from the sealed
@@ -651,7 +660,7 @@ func (up *UploadPipeline) ProactiveFlush(nowNs int64, idleThresholdNs int64, max
 		return false
 	}
 
-	frontier := atomic.LoadInt64(&up.lastWriteChunkIndex)
+	frontier := up.lastWriteChunkIndex.Load()
 	isSeq := isSequential
 
 	var bestIdx LogicChunkIndex = -1
