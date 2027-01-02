@@ -1038,19 +1038,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		// Parents go after the entry: one checked first can be taken by the
 		// empty-folder cleaner before the entry lands, and nothing would look again.
 		if !skipCreateParentDir {
-			dirParts := strings.Split(string(entry.FullPath), "/")
-			if err := f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, isFromOtherCluster); err != nil {
-				// The entry stays: deleting by path would destroy a concurrent create
-				// that already succeeded through the update branch, and the update keeps
-				// the inode and crtime while mtime only survives the store to the second.
-				// It is not announced - the aggregator replicates creates into peer
-				// stores, so a failed write would land on all of them rather than on the
-				// one filer whose next write into that folder repairs it.
-				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
-				if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
-					// ErrBucketDeleted tells the caller that nothing was stored.
-					return fmt.Errorf("%s was stored while its bucket was deleted", entry.FullPath)
-				}
+			if err := f.ensureParentsOfStored(ctx, entry, isFromOtherCluster); err != nil {
 				return err
 			}
 		}
@@ -1069,6 +1057,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		// answer then, or an error, and sends it again.
 		directoryMissing := func() bool { return false }
 		if !skipCreateParentDir {
+			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
+				return err
+			}
 			directoryMissing = f.LookUpDirectoryOf(ctx, entry.FullPath)
 		}
 		updateCtx, sent := ctx, *entry
@@ -1125,8 +1116,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
 		if directoryMissing() {
-			if err := f.EnsureParentDirectories(ctx, entry, isFromOtherCluster); err != nil {
-				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+			if err := f.ensureParentsOfStored(ctx, entry, isFromOtherCluster); err != nil {
 				return err
 			}
 		}
@@ -1142,6 +1132,27 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
 	return nil
+}
+
+// ensureParentsOfStored creates the directories missing above entry, which CreateEntry
+// has just stored.
+func (f *Filer) ensureParentsOfStored(ctx context.Context, entry *Entry, isFromOtherCluster bool) error {
+	err := f.EnsureParentDirectories(ctx, entry, isFromOtherCluster)
+	if err == nil {
+		return nil
+	}
+	// The entry stays: deleting by path would destroy a concurrent create
+	// that already succeeded through the update branch, and the update keeps
+	// the inode and crtime while mtime only survives the store to the second.
+	// It is not announced - the aggregator replicates creates into peer
+	// stores, so a failed write would land on all of them rather than on the
+	// one filer whose next write into that folder repairs it.
+	glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+	if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
+		// ErrBucketDeleted tells the caller that nothing was stored.
+		return fmt.Errorf("%s was stored while its bucket was deleted", entry.FullPath)
+	}
+	return err
 }
 
 // LookUpDirectoryOf starts to look for the directory of p. The returned func waits for the

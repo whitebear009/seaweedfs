@@ -36,6 +36,20 @@ func TestLongPathNeedsItsDirectory(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// The caller takes ErrEntryNameTooLong to mean that nothing was stored.
+func TestLongPathWithoutItsDirectoryIsNotWrittenOver(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+	p := util.FullPath("/deep" + strings.Repeat("/a", maxPathForNewParents/2)).Child("child")
+	require.NoError(t, stub.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644}, Content: []byte("old")}))
+
+	err := f.CreateEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644}, Content: []byte("new")}, nil, false, false, nil, false, f.MaxFilenameLength)
+	require.ErrorIs(t, err, filer_pb.ErrEntryNameTooLong)
+	stored, err := stub.FindEntry(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(stored.Content))
+}
+
 func TestLongestPathWithNewParents(t *testing.T) {
 	f, stub := newTestFilerWithStubStore(t)
 	ctx := context.Background()

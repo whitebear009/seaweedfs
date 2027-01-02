@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +128,30 @@ func TestRequiredBucketIsDeletedByAnotherFiler(t *testing.T) {
 				if raceTestHas(c.store, p) != want {
 					t.Errorf("%s in the store: %v, want %v", p, !want, want)
 				}
+			}
+		})
+	}
+}
+
+// A write over an entry that a deleted bucket left behind is stored before the bucket is
+// missed. ErrBucketDeleted would have the caller delete the chunks that the entry now has.
+func TestRequiredBucketIsMissingForAnOldEntry(t *testing.T) {
+	for _, how := range []string{"create", "transaction"} {
+		t.Run(how, func(t *testing.T) {
+			c := newTwoFilers(t)
+			setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+			old := newFileEntry("/test-buckets/gone/dir/k", 5)
+			old.Attr.Mode = 0600
+			require.NoError(t, c.store.InsertEntry(context.Background(), old))
+			err := c.writeFile(filer_pb.WithBucketRequired(context.Background()), how, old.FullPath)
+			stored, findErr := c.store.FindEntry(context.Background(), old.FullPath)
+			require.NoError(t, findErr)
+			require.Equal(t, os.FileMode(0644), stored.Attr.Mode, "the write is stored")
+			if err == nil || errors.Is(err, filer_pb.ErrBucketDeleted) {
+				t.Errorf("the write was answered with %v, which says that nothing was stored", err)
+			}
+			if raceTestHas(c.store, "/test-buckets/gone") {
+				t.Error("the bucket was made again")
 			}
 		})
 	}
